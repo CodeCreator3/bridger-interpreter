@@ -1,7 +1,9 @@
 {
     "rust-analyzer.cargo.features": [
         "m5",
-        "m6"
+        "m6",
+        "m7",
+        "m8"
     ],
     "chat.tools.terminal.autoApprove": {
         "cargo test": true

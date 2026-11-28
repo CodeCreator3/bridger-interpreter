@@ -30,10 +30,15 @@
 
 use super::{Checker, Ctx, TyError};
 use crate::{
-    ast::{BinOp, Decl, Expr, Lit, Name, QArg, Rel, Rule, Span, Stmt, Term, Ty, TyKind, UnOp},
+    ast::{
+        Arm, BinOp, Decl, Expr, Lit, Name, Pattern, QArg, Rel, Rule, Span, Stmt, Term, Ty, TyKind,
+        UnOp,
+    },
     relations::check::check_generators,
-    types::{HashMap, TraitRef, MAX_NESTING},
+    types::{check::exhaustive::covers, HashMap, TraitRef, MAX_NESTING},
 };
+
+use exhaustive::{Con, Pat, Signature};
 
 impl Checker {
     /// The type of `e` in context `ctx`, checked against `expected` when one
@@ -722,9 +727,219 @@ impl Checker {
             }
 
             // ---- M7: algebraic data types ----
-            Expr::Ctor(..) => todo_m7!("T-Con"),
-            Expr::Match(..) => todo_m7!("T-Match (patterns, then exhaustiveness)"),
-            Expr::Try(..) => todo_m7!("T-Try"),
+            Expr::Ctor(name, args, span) => {
+                // Ctor looks the name up as the table says, with the wrong-arity report made before any argument is checked.
+                let found = self.program.decls.iter().find_map(|(parent, decl)| {
+                    if let Decl::Type(generics, variants) = decl {
+                        variants
+                            .iter()
+                            .find(|v| &v.name == name)
+                            .map(|v| (parent.clone(), generics.clone(), v.clone()))
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some((parent, generics, variant)) = found {
+                    if variant.fields.len() == args.len() {
+                        let mut replacements = HashMap::new();
+                        let mut mapped = vec![];
+                        for p in &generics.params {
+                            let meta = self.fresh_meta();
+                            if let Some(bound) = &p.bound {
+                                self.require_trait(bound.clone(), meta.clone(), *span);
+                            }
+                            replacements.insert(p.name.clone(), meta.clone());
+                            mapped.push(meta);
+                        }
+                        for (arg, field) in args.iter().zip(variant.fields.iter()) {
+                            let field_ty = field.substitute(&replacements);
+                            self.check_expr(arg, ctx, Some(&field_ty))?;
+                        }
+                        Ok(Ty::named(parent, mapped))
+                    } else {
+                        Err(TyError::ArityMismatch {
+                            callee: name.clone(),
+                            expected: variant.fields.len(),
+                            found: args.len(),
+                            span: *span,
+                        })
+                    }
+                } else if self.program.decls.contains_key(name) {
+                    Err(TyError::NotAConstructor {
+                        name: name.clone(),
+                        span: *span,
+                    })
+                } else {
+                    Err(TyError::UnknownConstructor {
+                        name: name.clone(),
+                        span: *span,
+                    })
+                }
+
+                // It maps the declaration’s type parameters to fresh inference variables, records any declared bound with
+                // require_trait as your Var arm does, and builds the constructed type.
+
+                // If the expected type has the same head, unify with it now, so that an argument such as an unannotated
+                // lambda is checked against a known type.
+
+                // Each argument is then checked against its field’s type with the map applied.
+            }
+            Expr::Match(e, arms, span) => {
+                // Match checks the scrutinee with no expected type.
+
+                let val = self.check_expr(e, ctx, None)?;
+
+                // If the scrutinee diverges, call dead_after with the
+                // scrutinee’s span and the span of the match.
+                if self.is_diverging(e.span()) {
+                    self.dead_after(e.span(), *span);
+                }
+
+                // The result type is the expected type if there is
+                // one, or a fresh variable.
+
+                let result = if let Some(expected_type) = expected {
+                    expected_type.clone()
+                } else {
+                    self.fresh_meta()
+                };
+
+                // Each arm checks, on its own copy of the context,
+                // its pattern, its guard against Bool,
+                // and its body against the result type.
+
+                for arm in arms {
+                    let mut map = HashMap::new();
+                    let arm_ctx = self.check_pattern(&arm.pat, &val, ctx, &mut map)?;
+                    if let Some(guard) = &arm.guard {
+                        self.check_expr(guard, &arm_ctx, Some(&Ty::bool()))?;
+                    }
+                    self.check_expr(&arm.body, &arm_ctx, Some(&result))?;
+                }
+
+                // Exhaustiveness comes after every arm, so a disagreeing arm is reported ahead of a gap:
+                // when is_exhaustive is false, the result is NonExhaustiveMatch at the match.
+
+                if self.is_exhaustive(arms, &val) {
+                    // If there is at least one arm and every body diverges, call record_diverging on the match.
+                    let mut all_diverge = false;
+                    for arm in arms {
+                        if self.is_diverging(arm.body.span()) {
+                            all_diverge = true;
+                        }
+                    }
+                    if (!arms.is_empty() && all_diverge) {
+                        self.record_diverging(*span);
+                    }
+                    Ok(result)
+                } else {
+                    Err(TyError::NonExhaustiveMatch { span: *span })
+                }
+            }
+            Expr::Try(e, span) => {
+                // ? checks its operand with no expected type.
+
+                let val = self.check_expr(e, ctx, None)?;
+
+                // An operand that diverges calls dead_after and the form takes a fresh variable.
+
+                if self.is_diverging(e.span()) {
+                    let meta = self.fresh_meta();
+                    self.record(*span, meta.clone());
+                    Ok(meta)
+                } else {
+                    let val = self.resolve(&val); // the skeleton says "after resolving"
+                    if let Some(ret) = ctx.ret() {
+                        match val.kind {
+                            TyKind::Named(name, args) if name == "Result" && args.len() == 2 => {
+                                // build the two-fresh carrier, unify ret, then E with e2
+                                let t = self.fresh_meta();
+                                let e2 = self.fresh_meta(); // this is E'
+                                let carrier = Ty::named("Result".to_string(), vec![t, e2.clone()]);
+                                match self.unify(&ret, &carrier, *span) {
+                                    Ok(()) => {
+                                        let e = &args[1];
+                                        // Then E must unify with E', and if it does not, the result is
+                                        // Mismatch { expected: E', found: E, span }.
+                                        self.unify(&e2, e, *span)?;
+                                        if let TyKind::Meta(id) = ret.kind {
+                                            self.note_try_pinned(id);
+                                        }
+                                        // The form’s type is T.
+                                        self.record(*span, args[0].clone());
+                                        Ok(args[0].clone())
+                                    }
+                                    Err(_) => {
+                                        if ctx.in_lambda() {
+                                            Err(TyError::TryInLambda {
+                                                found: ret,
+                                                span: *span,
+                                            })
+                                        } else {
+                                            Err(TyError::TryInNonCarrierFunction {
+                                                ret,
+                                                span: *span,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            TyKind::Named(name, args) if name == "Option" && args.len() == 1 => {
+                                // build the one-fresh carrier, unify ret, no error comparison
+                                let t = self.fresh_meta();
+                                let carrier = Ty::named("Option".to_string(), vec![t]);
+                                match self.unify(&ret, &carrier, *span) {
+                                    Ok(()) => {
+                                        if let TyKind::Meta(id) = ret.kind {
+                                            self.note_try_pinned(id);
+                                        }
+                                        self.record(*span, args[0].clone());
+                                        Ok(args[0].clone())
+                                    }
+                                    Err(_) => {
+                                        if ctx.in_lambda() {
+                                            Err(TyError::TryInLambda {
+                                                found: ret,
+                                                span: *span,
+                                            })
+                                        } else {
+                                            Err(TyError::TryInNonCarrierFunction {
+                                                ret,
+                                                span: *span,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            TyKind::Meta(_) => {
+                                if self.in_dead_code(*span) {
+                                    let meta = self.fresh_meta();
+                                    self.record(*span, meta.clone());
+                                    Ok(meta)
+                                } else {
+                                    Err(TyError::Ambiguous { span: *span })
+                                }
+                            }
+                            _ => Err(TyError::TryOnNonCarrier {
+                                found: val,
+                                span: *span,
+                            }),
+                        }
+                    } else {
+                        Err(TyError::ReturnOutsideFunction { span: *span })
+                    }
+                    // After resolving the operand’s type:
+
+                    // A Result<T, E> requires the context’s return type, ctx.ret(),
+                    // to unify with a Result of some fresh T' and E'.
+
+                    // No return type at all is ReturnOutsideFunction, and a return
+                    // type that will not unify is
+                    // TryInNonCarrierFunction { ret, span }, or TryInLambda { found:
+                    // ret, span } when ctx.in_lambda() holds.
+                }
+            }
 
             // ---- M8: objects ----
             Expr::Struct(..) => todo_m8!("T-Struct"),
@@ -739,6 +954,192 @@ impl Checker {
         });
         self.depth -= 1;
         result
+    }
+
+    fn check_pattern(
+        &mut self,
+        p: &Pattern,
+        scrut_ty: &Ty, // the scrutinee's type
+        ctx: &Ctx,     // the context to extend
+        bound: &mut HashMap<Name, Ty>,
+    ) -> Result<Ctx, TyError> {
+        // names bound so far (for | and non-linearity)) {
+
+        match p {
+            Pattern::Wild(_span) => Ok(ctx.clone()),
+            Pattern::Lit(lit, span) => {
+                let forced = match lit {
+                    Lit::Int(_) => Ty::int(),
+                    Lit::Bool(_) => Ty::bool(),
+                    Lit::Str(_) => Ty::str(),
+                    Lit::Unit => Ty::unit(),
+                };
+                self.unify(scrut_ty, &forced, *span)?;
+                Ok(ctx.clone())
+            }
+            Pattern::Var(name, span) => {
+                if bound.contains_key(name) {
+                    return Err(TyError::NonLinearPattern {
+                        name: name.clone(),
+                        span: *span,
+                    });
+                }
+                let m = self.fresh_meta();
+                self.unify(scrut_ty, &m, *span)?;
+                bound.insert(name.clone(), m.clone());
+                Ok(ctx.extend(name.clone(), m))
+            }
+            Pattern::Ctor(name, patterns, span) => {
+                let found = self.program.decls.iter().find_map(|(parent, decl)| {
+                    if let Decl::Type(generics, variants) = decl {
+                        variants
+                            .iter()
+                            .find(|v| &v.name == name)
+                            .map(|v| (parent.clone(), generics.clone(), v.clone()))
+                    } else {
+                        None
+                    }
+                });
+                match found {
+                    Some((parent, generics, variant)) => {
+                        if variant.fields.len() != patterns.len() {
+                            return Err(TyError::ArityMismatch {
+                                callee: name.clone(),
+                                expected: variant.fields.len(),
+                                found: patterns.len(),
+                                span: *span,
+                            });
+                        }
+                        let mut replacements = HashMap::new();
+                        let mut mapped = vec![];
+                        for p in &generics.params {
+                            let meta = self.fresh_meta();
+                            if let Some(trait_bound) = &p.bound {
+                                self.require_trait(trait_bound.clone(), meta.clone(), *span);
+                            }
+                            replacements.insert(p.name.clone(), meta.clone());
+                            mapped.push(meta);
+                        }
+                        let constructed = Ty::named(parent, mapped);
+                        self.unify(scrut_ty, &constructed, *span)?;
+                        let mut ctx_cur = ctx.clone();
+                        for (pat, field) in patterns.iter().zip(variant.fields.iter()) {
+                            let field_ty = field.substitute(&replacements);
+                            ctx_cur = self.check_pattern(pat, &field_ty, &ctx_cur, bound)?;
+                        }
+                        Ok(ctx_cur)
+                    }
+                    None => {
+                        if self.program.decls.contains_key(name) {
+                            Err(TyError::NotAConstructor {
+                                name: name.clone(),
+                                span: *span,
+                            })
+                        } else {
+                            Err(TyError::UnknownConstructor {
+                                name: name.clone(),
+                                span: *span,
+                            })
+                        }
+                    }
+                }
+            }
+            Pattern::Tuple(patterns, span) => {
+                let metas = vec![];
+                for _ in patterns {
+                    metas.push(self.fresh_meta());
+                }
+                let tuple = Ty::tuple(metas);
+                self.unify(scrut_ty, &tuple, *span)?;
+                let mut ctx_cur = ctx.clone();
+                for (pat, meta) in patterns.iter().zip(metas) {
+                    ctx_cur = self.check_pattern(pat, &meta, &ctx_cur, bound)?;
+                }
+                Ok(ctx_cur)
+            }
+            Pattern::List(patterns, optional_rest, span) => {
+                let elem = self.fresh_meta();
+                self.unify(scrut_ty, &Ty::list(elem), *span)?;
+                let mut ctx_cur = ctx.clone();
+                for pat in patterns {
+                    ctx_cur = self.check_pattern(pat, &elem, &ctx_cur, bound)?;
+                }
+                if let Some(rest) = optional_rest {
+                    ctx_cur = self.check_pattern(pat, &Ty::list(elem), &ctx_cur, bound)?;
+                }
+                Ok(ctx_cur)
+            }
+            Pattern::Cons(pattern, pattern1, span) => {
+                let elem = self.fresh_meta();
+                self.unify(scrut_ty, &Ty::list(elem), *span)?;
+                let mut ctx_cur = ctx.clone();
+                ctx_cur = self.check_pattern(pattern, &elem, &ctx_cur, bound)?;
+                ctx_cur = self.check_pattern(pattern1, &Ty::list(elem), &ctx_cur, bound)?;
+                Ok(ctx_cur)
+            }
+            Pattern::Struct(name, items, span) => todo_m8!(),
+            Pattern::Or(pattern, pattern1, span) => {
+                let mut bound1 = bound.clone();
+                let left = self.check_pattern(pattern, scrut_ty, ctx, &mut bound1)?;
+                let mut bound2 = bound.clone();
+                let right = self.check_pattern(pattern1, scrut_ty, ctx, &mut bound2)?;
+
+                for key in bound1.keys() {
+                    if !bound2.contains_key(key) {
+                        return Err(TyError::OrPatternBindings {
+                            name: *key,
+                            span: *span,
+                        });
+                    }
+                }
+
+                for key in bound2.keys() {
+                    if !bound1.contains_key(key) {
+                        return Err(TyError::OrPatternBindings {
+                            name: *key,
+                            span: *span,
+                        });
+                    }
+                }
+
+                for key in bound1.keys() {
+                    match self.unify(bound1.get(key).unwrap(), bound2.get(key).unwrap(), *span) {
+                        Ok(_) => (),
+                        Err(_) => {
+                            return Err(TyError::OrPatternBindings {
+                                name: *key,
+                                span: *span,
+                            })
+                        }
+                    }
+                }
+
+                Ok(left)
+            }
+        }
+
+        // check_pattern takes a pattern, the scrutinee’s type, and a context to extend.
+
+        // It also needs to know which variables this pattern has bound so far, to raise NonLinearPattern at the second
+        // occurrence and to compare the sides of an |.
+
+        // A ...rest binder goes through the same path as a variable, at the type of the list.
+
+        // An | checks each side on its own context.
+
+        // Both must bind the same names, and their types must unify, or the result is OrPatternBindings at the whole pattern.
+
+        // A struct pattern looks its name up first.
+
+        // It then rejects a repeated field, and instantiates the declaration’s type parameters as a constructor pattern
+        // does before unifying with the scrutinee’s type.
+
+        // Each named field’s pattern is checked against that field’s type with the map applied,
+        // and an undeclared field is NoSuchField at the field’s pattern.
+
+        // Every mismatch is reported at the pattern’s own span.
+
+        // In a Mismatch, the scrutinee’s type is expected and the pattern’s is found.
     }
 
     /// Make `a` and `b` the same type, or fail with a `Mismatch` at `span`.
@@ -913,6 +1314,113 @@ impl Checker {
                 name: rule.head.name.clone(),
                 span: rule.head.span,
             }),
+        }
+    }
+
+    /// Exhaustiveness (T-Match's last premise): whether the unguarded arms
+    /// cover every value of `scrut_ty`. A guarded arm contributes no row,
+    /// since its guard may fail. Builds one `Pat` per unguarded arm with
+    /// `normalize` and asks `exhaustive::covers`, passing `signature`.
+    fn is_exhaustive(&self, arms: &[Arm], scrut_ty: &Ty) -> bool {
+        let mut unguarded_arms = vec![];
+        for arm in arms {
+            if arm.guard.is_none() {
+                unguarded_arms.push(arm)
+            }
+        }
+        let mut normalized_arms = vec![];
+        for arm in unguarded_arms {
+            normalized_arms.push(self.normalize(&arm.pat));
+        }
+        covers(&normalized_arms, scrut_ty, signature(scrut_ty))
+    }
+
+    /// A pattern as the usefulness test sees it. A variable is `Pat::Wild`.
+    /// A literal is a constructor with no arguments. A tuple pattern is
+    /// `Con::Tuple(width)` over its parts. A list is built from `Con::Nil`
+    /// and `Con::Cons(head, tail)`: `[p, q]` is `Cons(p, Cons(q, Nil))`, and
+    /// `[p, ...rest]` is `Cons(p, Wild)`. A struct pattern is
+    /// `Con::Struct(name)` over every declared field in declaration order,
+    /// an unmentioned field as `Pat::Wild`.
+    fn normalize(&self, p: &Pattern) -> Pat {
+        match p {
+            Pattern::Wild(_) | Pattern::Var(_, _) => Pat::Wild,
+            Pattern::Lit(lit, _) => Pat::Con(
+                match *lit {
+                    Lit::Int(n) => Con::Int(n),
+                    Lit::Bool(b) => Con::Bool(b),
+                    Lit::Str(s) => Con::Str(s),
+                    Lit::Unit => Con::Unit,
+                },
+                vec![],
+            ),
+            Pattern::Ctor(_, patterns, span) => {
+                let subs = vec![];
+                for pat in patterns {
+                    subs.push(self.normalize(pat))
+                }
+                Pat::Con(Con::Ctor(name), subs)
+            }
+            Pattern::Tuple(patterns, span) => {
+                let subs = vec![];
+                for pat in patterns {
+                    subs.push(self.normalize(pat))
+                }
+                Pat::Con(Con::Tuple(patterns.len()), subs)
+            }
+            Pattern::List(patterns, _, span) => todo!(),
+            Pattern::Cons(pattern, pattern1, span) => todo!(),
+            Pattern::Struct(_, items, span) => todo!(),
+            Pattern::Or(pattern, pattern1, span) => todo!(),
+        }
+    }
+
+    /// The constructors of `ty`, each with its argument types, or `None`
+    /// for a type only a wildcard covers: `Int`, `String`, a function, a
+    /// reference, a type parameter, an unsolved variable. Resolve `ty`
+    /// first. A generic type's constructors take its type arguments: the
+    /// signature of `Option<Bool>` is `Some` with `[Bool]`, then `None`.
+    fn signature(&self, ty: &Ty) -> Option<Signature> {
+        let resolved_ty = self.resolve(ty);
+        match resolved_ty.kind {
+            TyKind::Unit => Some(vec![(Con::Unit, vec![])]),
+            TyKind::Bool => Some(vec![(Con::Bool(true), vec![]), (Con::Bool(false), vec![])]),
+            TyKind::List(elem) => Some(vec![
+                (Con::Nil, vec![]),
+                (
+                    Con::Cons,
+                    vec![elem.as_ref().clone(), Ty::list(elem.as_ref().clone())],
+                ),
+            ]),
+            TyKind::Named(name, elements) => {
+                if let Some(decl) = self.program.decls.get(&name) {
+                    match *decl {
+                        Decl::Type(gens, variants) => {
+                            // type param name -> the concrete type that filled it
+                            let map: HashMap<Name, Ty> = generics
+                                .params
+                                .iter()
+                                .zip(args.iter())
+                                .map(|(p, a)| (p.name.clone(), a.as_ref().clone()))
+                                .collect();
+                            Some(
+                                variants
+                                    .iter()
+                                    .map(|v| {
+                                        let field_tys =
+                                            v.fields.iter().map(|f| f.substitute(&map)).collect();
+                                        (Con::Ctor(v.name.clone()), field_tys)
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 }
@@ -1145,5 +1653,184 @@ mod helpers {
             TyKind::Fn(ps, r) => any(ps) || contains_ty(r, needle),
             _ => false,
         }
+    }
+}
+
+/// Provided helpers (Milestone M7): the usefulness test behind
+/// exhaustiveness checking. Paste this module at the end of the file,
+/// unchanged. Until `is_exhaustive` calls `covers`, nothing reaches this
+/// module, so `dead_code` is allowed here.
+#[allow(dead_code)]
+pub mod exhaustive {
+    use crate::ast::{Name, Ty};
+    use std::collections::HashSet;
+
+    /// A pattern as the usefulness test sees it: a wildcard, a constructor
+    /// applied to sub-patterns, or two alternatives. A variable is a
+    /// wildcard here, since it matches anything.
+    #[derive(Clone, Debug)]
+    pub enum Pat {
+        Wild,
+        Con(Con, Vec<Pat>),
+        Or(Box<Pat>, Box<Pat>),
+    }
+
+    /// The constructor at the head of a pattern. Literals are constructors
+    /// with no arguments; a tuple of width n is one constructor of arity n;
+    /// a list is `Nil` or `Cons(head, tail)`; a struct is one constructor
+    /// whose arguments are its fields in declaration order.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub enum Con {
+        Int(i64),
+        Bool(bool),
+        Str(String),
+        Unit,
+        Tuple(usize),
+        Nil,
+        Cons,
+        Ctor(Name),
+        Struct(Name),
+    }
+
+    /// A type's constructors, each with its argument types.
+    pub type Signature = Vec<(Con, Vec<Ty>)>;
+
+    /// The function `covers` asks for a type's signature: `None` for a type
+    /// that only a wildcard covers (`Int`, `String`, a function, ...).
+    pub type SignatureOf<'a> = dyn Fn(&Ty) -> Option<Signature> + 'a;
+
+    /// One row of the pattern matrix: a pattern per column.
+    type Row = Vec<Pat>;
+
+    /// Whether the rows cover every value of `ty`: no value of that type
+    /// escapes all of them.
+    pub fn covers(rows: &[Pat], ty: &Ty, signature: &SignatureOf<'_>) -> bool {
+        let matrix: Vec<Row> = rows.iter().map(|p| vec![p.clone()]).collect();
+        !useful(&matrix, &[Pat::Wild], std::slice::from_ref(ty), signature)
+    }
+
+    /// Whether some value (of `tys`, one type per column) matches `q` and
+    /// no row of `rows`.
+    fn useful(rows: &[Row], q: &[Pat], tys: &[Ty], sig: &SignatureOf<'_>) -> bool {
+        let Some((head, q_rest)) = q.split_first() else {
+            return rows.is_empty();
+        };
+        let (ty, tys_rest) = (&tys[0], &tys[1..]);
+        // Continue with `pats` in place of the first column.
+        let go = |rows2: &[Row], pats: Vec<Pat>, arg_tys: Vec<Ty>| {
+            let mut q2 = pats;
+            q2.extend_from_slice(q_rest);
+            let mut tys2 = arg_tys;
+            tys2.extend_from_slice(tys_rest);
+            useful(rows2, &q2, &tys2, sig)
+        };
+        match head {
+            Pat::Or(a, b) => {
+                go(rows, vec![(**a).clone()], vec![ty.clone()])
+                    || go(rows, vec![(**b).clone()], vec![ty.clone()])
+            }
+            Pat::Con(c, args) => {
+                let arg_tys = arg_types(sig(ty), c, args.len());
+                go(&specialize(rows, c, args.len()), args.clone(), arg_tys)
+            }
+            Pat::Wild => {
+                let heads = head_constructors(rows);
+                let complete = sig(ty).filter(|cons| is_complete(cons, &heads));
+                match complete {
+                    Some(cons) => cons.into_iter().any(|(c, arg_tys)| {
+                        let rows2 = specialize(rows, &c, arg_tys.len());
+                        go(&rows2, vec![Pat::Wild; arg_tys.len()], arg_tys)
+                    }),
+                    None => useful(&default_rows(rows), q_rest, tys_rest, sig),
+                }
+            }
+        }
+    }
+
+    /// Constructor `c`'s argument types, or `n` placeholders when the type
+    /// has no signature (a literal of `Int` or `String`).
+    fn arg_types(sig: Option<Signature>, c: &Con, n: usize) -> Vec<Ty> {
+        let found = sig.and_then(|s| s.into_iter().find(|(k, _)| k == c));
+        match found {
+            Some((_, tys)) => tys,
+            None => vec![Ty::meta(u32::MAX); n],
+        }
+    }
+
+    /// Whether every constructor of a (non-empty) signature heads some row.
+    fn is_complete(sig: &Signature, heads: &HashSet<Con>) -> bool {
+        !sig.is_empty() && sig.iter().all(|(c, _)| heads.contains(c))
+    }
+
+    /// Every constructor at the head of some row, alternatives flattened.
+    fn head_constructors(rows: &[Row]) -> HashSet<Con> {
+        fn heads(p: &Pat, out: &mut HashSet<Con>) {
+            match p {
+                Pat::Wild => {}
+                Pat::Con(c, _) => {
+                    out.insert(c.clone());
+                }
+                Pat::Or(a, b) => {
+                    heads(a, out);
+                    heads(b, out);
+                }
+            }
+        }
+        let mut out = HashSet::new();
+        for p in rows.iter().filter_map(|row| row.first()) {
+            heads(p, &mut out);
+        }
+        out
+    }
+
+    /// The rows specialized to constructor `c` of arity `n`: a row headed
+    /// by `c` gives its arguments then its other columns, a row headed by a
+    /// wildcard gives `n` wildcards then its other columns, and a row headed
+    /// by another constructor is dropped.
+    fn specialize(rows: &[Row], c: &Con, n: usize) -> Vec<Row> {
+        let mut out = Vec::new();
+        for row in rows {
+            let Some((head, rest)) = row.split_first() else {
+                continue;
+            };
+            match head {
+                Pat::Con(k, args) if k == c => {
+                    out.push([args.as_slice(), rest].concat());
+                }
+                Pat::Con(..) => {}
+                Pat::Wild => {
+                    let wilds = vec![Pat::Wild; n];
+                    out.push([wilds.as_slice(), rest].concat());
+                }
+                Pat::Or(a, b) => {
+                    for alt in [a, b] {
+                        let r = [std::slice::from_ref(&**alt), rest].concat();
+                        out.extend(specialize(&[r], c, n));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The rows headed by a wildcard, without that column.
+    fn default_rows(rows: &[Row]) -> Vec<Row> {
+        let mut out = Vec::new();
+        for row in rows {
+            let Some((head, rest)) = row.split_first() else {
+                continue;
+            };
+            match head {
+                Pat::Wild => out.push(rest.to_vec()),
+                Pat::Con(..) => {}
+                Pat::Or(a, b) => {
+                    for alt in [a, b] {
+                        let r = [std::slice::from_ref(&**alt), rest].concat();
+                        out.extend(default_rows(&[r]));
+                    }
+                }
+            }
+        }
+        out
     }
 }
