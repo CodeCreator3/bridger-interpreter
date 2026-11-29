@@ -952,20 +952,21 @@ impl Interpreter {
                     extended_env = extended_env.extend(binding.0, binding.1)
                 }
                 let guard_output;
-                if arm.guard.is_none() {
-                    guard_output = true
-                } else {
-                    let guard = self.eval_expr(arm.guard.as_ref().unwrap(), &extended_env)?;
+                if let Some(guard_expr) = arm.guard {
+                    let guard = self.eval_expr(&guard_expr, &extended_env)?;
                     if let Value::Bool(b) = guard {
                         guard_output = b
                     } else {
                         return Err(Control::Raise(RuntimeError::TypeError {
                             expected: Ty::bool(),
                             found: type_of(&guard),
-                            span: arm.guard.as_ref().unwrap().span(),
+                            span: guard_expr.span(),
                         }));
                     }
+                } else {
+                    guard_output = true
                 }
+
                 if guard_output {
                     matched_optional = Some(arm);
                     break;
@@ -1044,11 +1045,7 @@ impl Interpreter {
                     let mut bindings = vec![];
 
                     for (pattern, val) in patterns.iter().zip(v_values.iter()) {
-                        if let Some(binding) = Self::match_pattern(pattern, val) {
-                            bindings.extend(binding);
-                        } else {
-                            return None;
-                        }
+                        bindings.extend(Self::match_pattern(pattern, val)?);
                     }
                     Some(bindings)
                 } else {
@@ -1062,11 +1059,7 @@ impl Interpreter {
                     }
                     let mut bindings = vec![];
                     for (pattern, value) in patterns.iter().zip(vals.iter()) {
-                        if let Some(binding) = Self::match_pattern(pattern, value) {
-                            bindings.extend(binding);
-                        } else {
-                            return None;
-                        }
+                        bindings.extend(Self::match_pattern(pattern, value)?);
                     }
                     Some(bindings)
                 } else {
@@ -1082,11 +1075,7 @@ impl Interpreter {
                             for pattern in patterns {
                                 let head = remaining_list.head().unwrap();
                                 remaining_list = remaining_list.tail().unwrap();
-                                if let Some(binding) = Self::match_pattern(pattern, head) {
-                                    bindings.extend(binding);
-                                } else {
-                                    return None;
-                                }
+                                bindings.extend(Self::match_pattern(pattern, head)?);
                             }
                             bindings.push((name.clone(), Value::List(remaining_list.clone())));
                             Some(bindings)
@@ -1099,11 +1088,7 @@ impl Interpreter {
                         }
                         let mut bindings = vec![];
                         for (pattern, value) in patterns.iter().zip(list.iter()) {
-                            if let Some(binding) = Self::match_pattern(pattern, value) {
-                                bindings.extend(binding)
-                            } else {
-                                return None;
-                            }
+                            bindings.extend(Self::match_pattern(pattern, value)?)
                         }
                         Some(bindings)
                     }
@@ -1115,19 +1100,9 @@ impl Interpreter {
                 if let Value::List(list) = v {
                     if let Some((head, tail)) = list.uncons() {
                         let mut bindings = vec![];
-                        if let Some(binding) = Self::match_pattern(pattern, head) {
-                            bindings.extend(binding)
-                        } else {
-                            return None;
-                        }
+                        bindings.extend(Self::match_pattern(pattern, head)?);
 
-                        if let Some(binding) =
-                            Self::match_pattern(pattern1, &Value::List(tail.clone()))
-                        {
-                            bindings.extend(binding)
-                        } else {
-                            return None;
-                        }
+                        bindings.extend(Self::match_pattern(pattern1, &Value::List(tail.clone()))?);
 
                         Some(bindings)
                     } else {
