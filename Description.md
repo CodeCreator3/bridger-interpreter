@@ -1,160 +1,166 @@
-## Concept questions
-A few sentences each, in your own words. These are about the code you wrote. Point at your own implementation where a question asks you to, rather than repeating the textbook's answers.
-
 ```
-$ cat deps.brg
-relation needs : (String, String);
-relation uses : (String, String);
+$ cat calc.brg
+type Calc = Num(Int) | Add(Calc, Calc) | Div(Calc, Calc);
 
-rule uses(a, b) :- needs(a, b);
-rule uses(a, c) :- needs(a, b) and uses(b, c);
+fn result(e: Calc) -> Result<Int, String> = match e {
+    Num(n) => Ok(n),
+    Add(l, r) => Ok(result(l)? + result(r)?),
+    Div(l, r) => {
+        let d = result(r)?;
+        if d == 0 { Err("divide by zero") } else { Ok(result(l)? / d) }
+    },
+};
 
 fn main() {
-    let edges = [("app", "ui"), ("ui", "gfx"), ("app", "net"), ("net", "io")];
-    for e in edges { add needs(e.0, e.1); }
-    println(solutions uses("app", ?m));
-    println(uses("io", "app"));
-    for uses(?m, "io") { println(m); }
+    println(result(Add(Num(1), Div(Num(8), Num(2)))));
+    println(result(Div(Num(1), Add(Num(0), Num(0)))));
 }
 
-$ cargo run -q --features m6 -- deps.brg
-["gfx", "io", "net", "ui"]
-false
-app
-net
+$ cargo run -q --features m7 -- calc.brg
+Ok(5)
+Err("divide by zero")
 ```
 
-**solutions uses("app", ?m) in deps.brg (from above) is ["gfx", "io", "net", "ui"]. Using your engine, explain how uses("app", "io") gets derived: which round of your fixpoint first produces it, which rule fires, and what substitution your unify builds for each generator. How does your loop decide that it has reached the fixpoint? Why does the same loop terminate on a graph with a cycle, such as an extra fact needs("io", "app")?**
-uses("app", "io") is derived with this rule `rule uses(a, c) :- needs(a, b) and uses(b, c);` because a can be bound to app, b can be bound to net, and c can be bound to io. This builds off of needs having the relations (app, net) and (net, io) and uses having the other rule `rule uses(a, b) :- needs(a, b);`. Its the second round because uses(net, io) has to be bound first. For `rule uses(a, c) :- needs(a, b) and uses(b, c);` there are two generators: needs(a,b) and uses(b,c) the generated values are what I already mentioned. My loop decides it has reached the fixpoint like this: it checks all the rules, for each rule it adds facts to the database, if the facts were already present for every rule, then we're done. On a graph with a circle, we cycle once, have all the facts, and exit.
-
-**solutions needs(?a, ?) is ["app", "net", "ui"], three values from four facts. Point at where your engine cuts each match down to the named holes, removes duplicates, and sorts. Why must the anonymous hole be cut away before duplicates are removed? Why does each ? need a fresh variable name, and what would solutions needs(?, ?) return if your engine gave every anonymous hole the same name?**
-That happens around lines 198 of engine.rs. If the binding was labeled as an unnamed hole, its removed (not added to `named`). The subs are then sorted with the value compare fn. The list has dedup called which removes duplicates. The anonymous holes must be cut away before duplicates are removed because anonymous holes won't be part of the solution. Each ? needs a fresh variable name to distinguish them from each other. needs(?, ?) returns whether there is a needs relation where both sides are the same (in that scenario).
-
-**rule leaf(a) :- size(a, n) and m > cap; is Unbound (m), but n > cap is accepted, and so is { let m = n * 2; m > cap }. Walk through your check_range_restriction on all three: which names free_vars gives for each filter, and which test lets each name through or rejects it. Why does the language insist that every head variable be bound by a generator? What would a rule like rule uses(a, c) :- needs(a, b); have to mean if it were allowed?**
-for the first one, this code checks for unbound vars:
-
 ```
-for term in rule.head.terms.clone() {
-        match term {
-            Term::Var(name) => {
-                if !names.contains(&name) {
-                    return Err(RuleError::Unbound {
-                        var: name,
-                        span: rule.head.span,
-                    });
-                }
-            }
-            _ => (),
-        }
-    }
-```
+$ cat gap.brg
+type Calc = Num(Int) | Add(Calc, Calc) | Div(Calc, Calc);
 
-for the second one, n is bound because it came from a generator.
-for the third one, m is bound by the let.
-
-free_vars:
-1: `rule leaf(a) :- size(a, n) and m > cap;` - for `m > cap` gives `m` and `cap`
-2: `rule leaf(a) :- size(a, n) and n > cap;` - for `n > cap` gives `n` and `cap`
-3: `rule leaf(a) :- size(a, n) and { let m = n * 2; m > cap };` - for `{ let m = n * 2; m > cap }` gives `n` and `cap`
-
-My testing code looks like this:
-```
-if names.contains(&var) {
-    continue;
-}
-if is_native(&var) {
-    continue;
-}
-match program.decls.get(&var) {
-    Some(_) => continue,
-    None => {
-        return Err(RuleError::Unbound {
-            var,
-            span: term.span(),
-        })
-    }
-}
-```
-it allows free vars that are given by generators with `names.contains(&var)`, natives with `is_native(&var)`, and declarations with `match program.decls.get(&var)`
-
-If we allowed `rule uses(a, c) :- needs(a, b);`, then I'm not sure where we would get a values for b. Filters should reduce the number of substitutions that work, not add new substitutions with new variables.
-
-
-
-
-```
-$ cat hops.brg
-relation link : (String, String);
-relation near : (String, String);
-
-fn hops(n: Int) -> Bool = if n <= 0 { true } else { hops(n - 1) };
-
-rule near(a, b) :- link(a, b) and hops(2);
+fn size(e: Calc) -> Int = match e {
+    Num(_) => 1,
+    Add(l, r) => 1 + size(l) + size(r),
+};
 
 fn main() {
     println("start");
-    add link("a", "b");
-    println(solutions near(?a, ?b));
+    println(size(Num(1)));
 }
 
-$ cargo run -q --features m6 -- hops.brg
-  × `hops` is recursive, so a filter calling it might not terminate
-   ╭─[hops.brg:6:35]
- 5 │
- 6 │ rule near(a, b) :- link(a, b) and hops(2);
-   ·                                   ───┬───
-   ·                                      ╰── here
- 7 │
+$ cargo run -q --features m7 -- gap.brg
+  × match is not exhaustive
+   ╭─[gap.brg:3:27]
+ 2 │
+ 3 │ fn size(e: Calc) -> Int = match e {
+   ·                           ────┬────
+   ·                               ╰── here
+ 4 │     Num(_) => 1,
    ╰────
 ```
-**hops.brg (above) is rejected as Recursive, although hops(2) always returns. Show where your check_pure finds the cycle and why it reports Recursive rather than Impure. Then, for the filter note(a), where note calls println, explain how your code builds the witness [note, println], and how it computes the impure set I as a least fixpoint over the program's functions.**
-Around line 430 of `relations\check.rs` we iterate over the functions in the filter and call `calls_itself` on that fn. That fn essentially finds all subexpressions of that fn and checks if there are any calls to the fn itself.
-It reports recursive rather than impure because technically recursion isn't impure by itself; however, its still not allowed in a filter, so it needs to be rejected.
-For the witness of note(a), my code calls witness_in which is given the fn to check for purity and a list of all impure fns. It looks at all sub expressions of the fn and for variables, it checks if they are in the list of impure fns. If so, it gets the witness from the impure fn list element that was found.
-To build the impure set, I check all fns in the program directly for impurities by calling witness_in (starting with an empty impure set), which finds all the fns that are directly doing impure things like calling print. Then it keeps looping with the updated impure set calling witness_in which adds fns that call impure fns. This keeps going until the impure set is no longer being updated.
 
-**The purity check already rejects every filter that queries, yet your engine also keeps a materializing flag. Point at where you set and clear it in solutions, and explain why it must be cleared before an error from the rounds is returned. Using the textbook's p/q/r program from the chapter's design problems, describe what your engine would do, run without the checks, if the flag were not there.**
-in `engine.rs` in the solutions fn, we set `materializing` to true before calling `run_rounds` which finds all the solutions, then we set `materializing` to false
-It must be cleared before an error is returned, because if an error is returned during rule evaluation, it will be return out of the function skipping the setting of `materializing` to false, which will cause every later query to be stuck.
-For p/q/r without the checks and without the materializing flag, the engine would start deriving all facts to find `solutions p(?x)` and in the process need to derive all facts to compute the query `not r(x)` which would require computing `p(x)` cycling in a loop causing stack overflow.
+# Concept questions
+A few sentences each, in your own words. These are about the code you wrote. Point at your own implementation where a question asks you to, rather than repeating the textbook's answers.
 
-## How you implemented it
-**Walk through your solutions from start to finish: how you turn the query's arguments into terms, how you compute the fixpoint (the starting facts, one round, and firing one rule through its generators and filters), and how you build the answer. Say how your Subst::unify handles a variable already bound, and how it leaves the original substitution unchanged on failure. Naming the provided tools you used (RelationDb, Subst, compare, type_of, env.root(), Control) is encouraged.**
-Solutions procedure:
-- if materializing, raise QueryInFilter
-- determine the relations name by looking it up
-- for each argument of the query, create a term
-    - if it is an expression, evaluate that and make it a Term::Val
-    - if it is a named hole, make it a Term::Var
-    - if it is an unnamed hole, make it a Term::Var with the name "anonX" (each one gets a unique X)
-- check the arity of these terms against the relations columns
-- add starting facts
-    - if the facts have already been memoized into self.db.derived, just use those
-    - otherwise compute the base facts from relations and rules
-- compute the rest of the facts and apply filters until no new facts are added 
-    - I set materializing to true before starting this and false after
-    - I made sure to store the error and report after materializing is reset
-    - for each iteration, we iterate over all rules, and for each rule we run through all the conjucts in the body
-        - if the conjuct is a generator, we create substitutions that match that relation
-        - if its a filter, we remove subs that don't pass the filter
-- once we get an answer from this, we get just named holes, sort the subs, and remove duplicates
+**calc.brg (above) prints Err("divide by zero") for Div(Num(1), Add(Num(0), Num(0))). Trace that call through your code: which arm of the match runs at each level, what your matcher binds, and what your Try arm does when result(r)? sees an Ok. Then explain how a failing ? leaves the enclosing function: what your evaluator raises, and which part of your earlier code turns it into the function's result.**
 
-In unify if a var is already bound, we check if they are unequal, if so we return None (the positions disagreed), if they are equal, we continue. It clones self, so its not actually changing itself its returning a new sub. 
+The match calls reach my e_match function in eval.rs. The scrutinee is `Div(Num(1), Add(Num(0), Num(0)))`. My code then iterates through the arms checking for a match. When it reaches `Div(l, r)`, it matches, causing the body of the that arm to run with the bindings `l = Num(1)`, `r = Add(Num(0), Num(0))`. The body then calls `result` on `r`. `r` matches to `Add(l, r)`, which binds `l = Num(0)`, `r = Num(0)`. These are both put through `result` which gives `Ok(0)` for both. The `?` activates my try arm in eval.rs which calls `e_try`. Because the constructor's name for both results are `"Ok"`, the try simply returns a cloned version of the inner value (which is `0` for both). `0 + 0 = 0`, so the outer `result(r)` returns `Ok(0)`. The `?` then unwraps the `0` and `d` is bound to `0`. The proceeding if check resolves to true, meaning the first branch is taken. This branch returns `Err("divide by zero")` for `result(Div(Num(1), Add(Num(0), Num(0))))`.
 
-I used the relational database, I used Subst, I used compare, I used type_of, and I used Control.
+A failing ? raises `Err(Control::Return(val))` in `e_try`. This immediately causes the result of `result` to be the error (which is `Err("divide by zero")` in the case of `result` in `calc.brg`)
 
-**Describe how your check_pure decides what a call reaches: how you tell a local from a top-level function or a native, how you treat map, filter, and fold callbacks, and which of the provided helpers (subexprs, free_vars, bound_names) you used and where.**
-Determining what a call reaches:
-- how you tell a local from a top-level function or a native:
-    - to determine if its a local, we check against bound names
-    - to determine if its a top-level function, we compare it to the set of top-level functions provided by program
-    - to determine if its a native, we compare it to the set of natives
-- how you treat map, filter, and fold callbacks
-    - my witness_in fn (which checks the purity of functions), checks for map filter and fold, assigning the number 1 for map and filter and 2 for fold (to get the index of where the inner var is), then we look at that var, if its an impure fn, a relation, or a global, then we report impurity
-- I did use subexprs, but realized that it only gets surface level subexprs; it's not a recursive search. So I made all_subexprs which gets every single expression I used it when checking for impure exprs like deref
-- I used free_vars to make sure filters were only reading from generators or vars they created
-- I used bound_names to check if a callee was a local in a term (making it not a relation)
+
+**gap.brg (above) is rejected before it runs, although main never builds a Div. Show what your normalize produces for each arm of size, what your signature returns for Calc, and how covers concludes that a value escapes every row. Why must signature return None for Int, and what would go wrong if it returned the literals that appear in the arms?**
+
+Normalize:
+
+`Num(_)` -> `Pat::Con(Con::Ctor("Num"), vec![Pat::Wild])`
+
+`Add(l, r)` -> `Pat::Con(Con::Ctor("Add"), vec![Pat::Wild, Pat::Wild])`
+
+My signature returns 
+```
+Some(
+    vec![
+        (Con::Ctor("Num"), vec![
+            Ty{kind: TyKind::Int, span: ..}
+            ]), 
+        (Con::Ctor("Add"), vec![
+            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}, 
+            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}]), 
+        (Con::Ctor("Div"), vec![
+            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}, 
+            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}])
+        ]
+    )
+```
+In `covers`, the matrix for the match in `size` ends up looking like this:
+```
+[
+    [Pat::Con(Con::Ctor("Num"), vec![Pat::Wild])],
+    [Pat::Con(Con::Ctor("Add"), vec![Pat::Wild, Pat::Wild])]
+]
+```
+It then calls `useful` with that matrix as `rows`, `&[Pat::Wild]` for `q`, `[Ty{kind: TyKind::Named("Calc", vec![]), span: ..}]` for `tys`, and the `signature` fn for `sig`. `useful` then opens the signature, and goes through each constructor seeing if `&[Pat::Wild]` would be useful as a match for that constructor. `covers` would then return the not of that. When `useful` hits the `Div(Calc, Calc)` it would consider `&[Pat::Wild]` to be useful and therefore find that the match function doesn't cover all cases.
+
+Int has no constructors, therefore it can only be caught with a wild or a variable. For signature of Int to return the literals that appear in the arms, it would have to return all possible int literals, which would be crazy.
+
+**match (Some(1), true) { (None, _) => 0, (_, false) => 1 } is not exhaustive, but neither column alone has a missing constructor. Name a value that escapes both arms, and explain how the usefulness test finds the gap by looking at the two columns together. Then explain why your is_exhaustive leaves out a guarded arm, using match Err("no") { Ok(n) if n > 0 => n, Ok(_) | Err(_) => 0 }.**
+
+`(Some(1), true)` would escape both arms.
+
+The usefulness test would try all combinations to see if a wild at the end would be useful. When it reaches the `(Some(1), true)` combination, it would find the wild to be useful.
+
+My `is_exhaustive` leaves out guards because determining if guarded arms are exhaustive is an impossible problem. In `match Err("no") { Ok(n) if n > 0 => n, Ok(_) | Err(_) => 0 }`, the guarded arm is ignored, and the `Ok(_) | Err(_) => 0` arm is used to check for exhaustiveness.
+
+**match (1, 2) { (a, a) => a, _ => 0 } is NonLinearPattern and match Some(1) { Some(a) | None => 0 } is OrPatternBindings. Point at where your check_pattern catches each one. Why does Bridger reject a repeated variable instead of reading it as an equality test, and why must both sides of an | bind the same names at the same types?**
+
+In my `check_pattern` fn, a top-level mutable map of bindings is kept. In `(a, a)`, the first `a` would get added to that map in `Pattern::Var`. When the `Pattern::Var` arm is called again for the second `a`, the name would already be in the map, so `NonLinearPattern` would be raised. My `Pattern::Or` branch creates a seperate list of bindings for each side. Once both sides have been evaluated, it makes sure that there are no names bound in one that aren't bound in the other and it makes sure the bindings to those names match, otherwise, it raises `OrPatternBindings`.
+
+Bridger rejects a repeated variable to maintain linearity, allowing for disjoint unions.
+
+Both sides of | must bind the same names to the same types because the right side of the => needs a consistent set of bindings to be checked properly.
+
+**A rule filter that reaches a recursive function is Recursive, yet a guard may reach one: match 1 { k if false and up(k) => 0, _ => 1 } is accepted, where up calls itself. Explain why the two places are treated differently, and how your check_guards reuses your M6 purity judgment while allowing recursion. How does your code build the witness [ping, println] for a guard that calls ping, which prints?**
+
+The two places are treated differently because if a rule has an infinite recurse, that hangs the engine, while if a match guard has an infinite recurse, that just causes the user's code to hang. 
+
+The `witness_in` fn (used by both filters and guards) doesn't check for recursion, it just finds an effect and returns the witness to that effect if found, which is important for both filters and guards. 
+
+`witness_in` takes a list of impure functions (which includes `println`), and their witnesses. `ping` would be included in that list (after prior code discovers `println` in `ping`), and when `witness_in` is called on the guard, it would see `ping` in both the guard and the impure list and report a witness that includes `ping` and `ping`'s own witness (`println`), giving `[ping, println]`
+
+# How you implemented it
+**Walk through your matcher from start to finish: one sentence per kind of pattern, saying how it decides whether the value fits and what it binds. Say how your :: and ...rest arms keep the tail shared, and how your | arm tries its sides. Naming the provided tools you used (Value::Ctor, List::uncons, Pattern::binders, type_of, Control) is encouraged.**
+
+Matcher:
+
+Pattern::Wild arm: always fits; return an empty binding list.
+
+Pattern::Lit arm: check if the value is the cooresponding lit, if so, empty binding list.
+
+Pattern::Var arm: always fits; bind the value to the name of the var.
+
+Pattern::Ctor arm: if the value is a constructor of the same type, match the patterns of the arguments then return all the bindings bound by that.
+
+Pattern::Tuple arm: if the value is a tuple of the same length, collect the bindings of the elements.
+
+Pattern::List arm: if the value is a list, check whether a ...rest is provided, if so, confirm there are less than or equal patterns before the ...rest than are actually in the list, then match all the patterns before the ...rest, then match the ...rest, then return all the bindings that resulted from that, if ...rest isn't provided, confirm the list is the same length as the number of patterns in the list pattern, then match them all and return all the bindings.
+
+Pattern::Cons arm: first check the value is a list, then check the list can be unconsed into a head and tail, then match the head to the first pattern and the tail to the second pattern.
+
+Pattern::Struct arm: unimplemented (m8 code)
+
+Pattern::Or arm: first try matching the value to the first pattern, if that fails, try matching the value to the second pattern
+
+
+My :: and ...rest arms keep the tail shared by using provided uncons and tail functions of the List type.
+
+I already described how the | arm tries its sides.
+
+Tools I used: Value::Ctor, List::uncons, List::tail
+
+**Describe your checker's Match and Try arms: how you check each arm on its own copy of the context, when you call is_exhaustive, and how ? decides between TryInNonCarrierFunction, TryInLambda, and a Mismatch of error types.**
+
+checker's Match and Try arms:
+
+    how I check each arm on its own copy of the context: 
+
+    `check_pattern` creates its own copy of ctx which is used only for the filter and body of that arm
+
+    when I call is_exhaustive: 
+
+    after checking every arm individually; if not exhaustive, report NonExhaustiveMatch
+
+    how ? decides between TryInNonCarrierFunction, TryInLambda, and a Mismatch of error types:
+
+    If the return type doesn't unify with a carrier that matches the wrapper, then we check if it is in a lambda, if so, TryInLambda, otherwise, TryInNonCarrierFunction. If the return type is a Meta, call note_try_pinned(id) on that meta, which can later cause TryInLambda in the Expr::Lambda arm if the lambda_ret happens to be a meta of the same id. 
 
 **Point out anything that was tricky, a bug you fixed, or a design choice you made. If you used an assistant, say what you had it do and how you checked its work.**
-- Something tricky was getting the correct witness values particularly with let bindings that bound impure fns
-- After writing the first pass of the whole m6 program by myself, debugging the rust errors myself, then working through 46 of the 64 tests with an assistant as my TA, the deadline was approaching. I decided to have the assistant work through the remaining 18 tests itself and give me a summary of what it changed. Unfortunately, after getting the program to pass 16 tests, the model started getting confused and wouldn't give me a coherant response, so I made my program pass the remaining 2 tests myself. Because of these setbacks, my submission ended up being a day late (overall m6 probably took around 8-10 hours to complete).
+
+One thing that was tricky was figuring out what the purpose of each helper function was. My assistant guided me through every code addition when I got stuck or was confused by the language of the textbook. The assistant also helped fix rust compilation issues. I checked its work by successfully compiling the code.

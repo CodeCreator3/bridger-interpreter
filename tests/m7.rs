@@ -436,18 +436,23 @@ fn a_guard_calling_a_local_closure_is_impure() {
     let src = "fn main() -> Int {\
         let g = |y: Int| { println(\"guard ran\"); true };\
         match 1 { k if g(k) => 1, _ => 2 } }";
-    assert!(matches!(
-        check_rules_src(src),
-        Err(RuleError::ImpureGuard { ref witness, .. }) if witness == &["g".to_string()]
-    ));
+    let result = check_rules_src(src);
+    assert!(
+        matches!(
+            result,
+            Err(RuleError::ImpureGuard { ref witness, .. }) if witness == &["g".to_string()]
+        ),
+        "{result:#?}"
+    );
     // a guard reaching a function with a function-typed parameter is rejected
     // for the same reason a filter is
     let hof = "fn app(g: fn(Int) -> Bool, x: Int) -> Bool = g(x);\
         fn main() -> Int = match 1 { k if app(|y| y > 0, k) => 1, _ => 2 };";
-    assert!(matches!(
-        check_rules_src(hof),
-        Err(RuleError::HigherOrder { .. })
-    ));
+    let result = check_rules_src(hof);
+    assert!(
+        matches!(result, Err(RuleError::HigherOrder { .. })),
+        "{result:#?}"
+    );
 }
 
 #[test]
@@ -556,10 +561,11 @@ fn a_pattern_of_the_wrong_type_blames_the_pattern() {
 
 #[test]
 fn a_try_in_a_lambda_and_a_wrong_pattern_shape_are_explained() {
-    assert!(matches!(
-        check_program("fn main() -> Int { let g = |x: Option<Int>| x?; 1 }"),
-        Err(TyError::TryInLambda { .. })
-    ));
+    let result = check_program("fn main() -> Int { let g = |x: Option<Int>| x?; 1 }");
+    assert!(
+        matches!(result, Err(TyError::TryInLambda { .. })),
+        "{result:#?}"
+    );
     assert!(matches!(
         check_program("type T = A(Int); fn main() -> Int = match A(1) { T { x } => x };"),
         Err(TyError::NotAStruct { .. })

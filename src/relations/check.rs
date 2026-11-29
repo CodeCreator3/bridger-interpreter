@@ -445,8 +445,78 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
 /// allowed, since a guard runs once per arm and need not be total. Reports
 /// `ImpureGuard { witness }`.
 pub fn check_guards(program: &Program) -> Result<(), RuleError> {
-    let _ = program;
-    todo_m7!("check_guards: every match guard in the program is pure")
+    let mut tops: Vec<&Expr> = vec![];
+    for decl in program.decls.values() {
+        match decl {
+            Decl::Fn(_, _, _, body) => tops.push(body),
+            Decl::Global(_, init) => tops.push(init),
+            _ => {}
+        }
+    }
+    for imp in &program.impls {
+        for m in &imp.methods {
+            tops.push(&m.body);
+        }
+    }
+    tops.extend(program.rules.iter().flat_map(|r| r.body.iter()));
+    let mut all_exprs = vec![];
+    for top in tops {
+        let subexprs = all_subexprs(top);
+        all_exprs.push((subexprs, bound_names(top)));
+    }
+    let impures = compute_impure(program);
+    let mut violations = vec![];
+    for exprs in all_exprs {
+        for expr in exprs.clone().0 {
+            if let Expr::Match(_, arms, _) = expr {
+                for arm in arms {
+                    if let Some(guard) = arm.clone().guard {
+                        for name in reached_fns(&guard, program) {
+                            if let Some(decl) = program.decls.get(&name) {
+                                if let Decl::Fn(_, params, _, _) = decl.clone() {
+                                    for param in params {
+                                        if let TyKind::Fn(_, _) = param.ty.kind {
+                                            violations.push((
+                                                RuleError::HigherOrder {
+                                                    name: name.clone(),
+                                                    span: guard.span(),
+                                                },
+                                                guard.span(),
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut locals = bound_names(&guard);
+                        locals.extend(arm.pat.binders());
+                        locals.extend(exprs.clone().1);
+                        if let Some(result) = witness_in(&guard, &locals, program, &impures) {
+                            violations.push((
+                                RuleError::ImpureGuard {
+                                    span: result.0,
+                                    witness: result.1,
+                                },
+                                result.0,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut earliest_span_option: Option<(RuleError, Span)> = None;
+    for violation in violations {
+        earliest_span_option = Some(match earliest_span_option {
+            Some(prev) if prev.1.start <= violation.1.start => prev,
+            _ => violation,
+        });
+    }
+    if let Some((err, _)) = earliest_span_option {
+        Err(err)
+    } else {
+        Ok(())
+    }
 }
 
 /// Provided helpers (Milestone M6): walks over expressions that no rule

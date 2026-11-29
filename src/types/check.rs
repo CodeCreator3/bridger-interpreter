@@ -501,7 +501,30 @@ impl Checker {
                     cx = cx.extend(param.clone().name, param_type.clone());
                     param_tys.push(param_type);
                 }
-                self.check_expr(expr, &cx, Some(&lambda_ret))?;
+                match self.check_expr(expr, &cx, Some(&lambda_ret)) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        let resolved = self.resolve(&lambda_ret);
+                        if let TyKind::Meta(id) = lambda_ret.kind {
+                            if self.try_pinned(id) {
+                                if let TyError::Mismatch {
+                                    expected, found, ..
+                                } = &e
+                                {
+                                    if self.resolve(expected) == resolved
+                                        || self.resolve(found) == resolved
+                                    {
+                                        return Err(TyError::TryInLambda {
+                                            found: resolved.clone(),
+                                            span: *span,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
 
                 let lam_type = Ty::func(param_tys, lambda_ret);
                 self.record(*span, lam_type.clone());
@@ -829,7 +852,7 @@ impl Checker {
                             all_diverge = true;
                         }
                     }
-                    if (!arms.is_empty() && all_diverge) {
+                    if !arms.is_empty() && all_diverge {
                         self.record_diverging(*span);
                     }
                     Ok(result)
@@ -1045,11 +1068,11 @@ impl Checker {
                 }
             }
             Pattern::Tuple(patterns, span) => {
-                let metas = vec![];
+                let mut metas = vec![];
                 for _ in patterns {
                     metas.push(self.fresh_meta());
                 }
-                let tuple = Ty::tuple(metas);
+                let tuple = Ty::tuple(metas.clone());
                 self.unify(scrut_ty, &tuple, *span)?;
                 let mut ctx_cur = ctx.clone();
                 for (pat, meta) in patterns.iter().zip(metas) {
@@ -1059,35 +1082,46 @@ impl Checker {
             }
             Pattern::List(patterns, optional_rest, span) => {
                 let elem = self.fresh_meta();
-                self.unify(scrut_ty, &Ty::list(elem), *span)?;
+                self.unify(scrut_ty, &Ty::list(elem.clone()), *span)?;
                 let mut ctx_cur = ctx.clone();
                 for pat in patterns {
                     ctx_cur = self.check_pattern(pat, &elem, &ctx_cur, bound)?;
                 }
                 if let Some(rest) = optional_rest {
-                    ctx_cur = self.check_pattern(pat, &Ty::list(elem), &ctx_cur, bound)?;
+                    ctx_cur = self.check_pattern(
+                        &Pattern::Var(rest.clone(), *span),
+                        &Ty::list(elem.clone()),
+                        &ctx_cur,
+                        bound,
+                    )?;
                 }
                 Ok(ctx_cur)
             }
             Pattern::Cons(pattern, pattern1, span) => {
                 let elem = self.fresh_meta();
-                self.unify(scrut_ty, &Ty::list(elem), *span)?;
+                self.unify(scrut_ty, &Ty::list(elem.clone()), *span)?;
                 let mut ctx_cur = ctx.clone();
                 ctx_cur = self.check_pattern(pattern, &elem, &ctx_cur, bound)?;
-                ctx_cur = self.check_pattern(pattern1, &Ty::list(elem), &ctx_cur, bound)?;
+                ctx_cur = self.check_pattern(pattern1, &Ty::list(elem.clone()), &ctx_cur, bound)?;
                 Ok(ctx_cur)
             }
-            Pattern::Struct(name, items, span) => todo_m8!(),
+            Pattern::Struct(name, _items, span) => match self.program.decls.get(name) {
+                Some(Decl::Struct(_, _)) => todo_m8!(),
+                _ => Err(TyError::NotAStruct {
+                    name: name.clone(),
+                    span: *span,
+                }),
+            },
             Pattern::Or(pattern, pattern1, span) => {
                 let mut bound1 = bound.clone();
                 let left = self.check_pattern(pattern, scrut_ty, ctx, &mut bound1)?;
                 let mut bound2 = bound.clone();
-                let right = self.check_pattern(pattern1, scrut_ty, ctx, &mut bound2)?;
+                let _right = self.check_pattern(pattern1, scrut_ty, ctx, &mut bound2)?;
 
                 for key in bound1.keys() {
                     if !bound2.contains_key(key) {
                         return Err(TyError::OrPatternBindings {
-                            name: *key,
+                            name: key.clone(),
                             span: *span,
                         });
                     }
@@ -1096,7 +1130,7 @@ impl Checker {
                 for key in bound2.keys() {
                     if !bound1.contains_key(key) {
                         return Err(TyError::OrPatternBindings {
-                            name: *key,
+                            name: key.clone(),
                             span: *span,
                         });
                     }
@@ -1107,7 +1141,7 @@ impl Checker {
                         Ok(_) => (),
                         Err(_) => {
                             return Err(TyError::OrPatternBindings {
-                                name: *key,
+                                name: key.clone(),
                                 span: *span,
                             })
                         }
@@ -1332,7 +1366,7 @@ impl Checker {
         for arm in unguarded_arms {
             normalized_arms.push(self.normalize(&arm.pat));
         }
-        covers(&normalized_arms, scrut_ty, signature(scrut_ty))
+        covers(&normalized_arms, scrut_ty, &|ty: &Ty| self.signature(ty))
     }
 
     /// A pattern as the usefulness test sees it. A variable is `Pat::Wild`.
@@ -1342,36 +1376,57 @@ impl Checker {
     /// `[p, ...rest]` is `Cons(p, Wild)`. A struct pattern is
     /// `Con::Struct(name)` over every declared field in declaration order,
     /// an unmentioned field as `Pat::Wild`.
+    #[allow(clippy::only_used_in_recursion)]
     fn normalize(&self, p: &Pattern) -> Pat {
         match p {
             Pattern::Wild(_) | Pattern::Var(_, _) => Pat::Wild,
             Pattern::Lit(lit, _) => Pat::Con(
-                match *lit {
-                    Lit::Int(n) => Con::Int(n),
-                    Lit::Bool(b) => Con::Bool(b),
-                    Lit::Str(s) => Con::Str(s),
+                match lit {
+                    Lit::Int(n) => Con::Int(*n),
+                    Lit::Bool(b) => Con::Bool(*b),
+                    Lit::Str(s) => Con::Str(s.clone()),
                     Lit::Unit => Con::Unit,
                 },
                 vec![],
             ),
-            Pattern::Ctor(_, patterns, span) => {
-                let subs = vec![];
+            Pattern::Ctor(name, patterns, _span) => {
+                let mut subs = vec![];
                 for pat in patterns {
                     subs.push(self.normalize(pat))
                 }
-                Pat::Con(Con::Ctor(name), subs)
+                Pat::Con(Con::Ctor(name.clone()), subs)
             }
-            Pattern::Tuple(patterns, span) => {
-                let subs = vec![];
+            Pattern::Tuple(patterns, _span) => {
+                let mut subs = vec![];
                 for pat in patterns {
                     subs.push(self.normalize(pat))
                 }
                 Pat::Con(Con::Tuple(patterns.len()), subs)
             }
-            Pattern::List(patterns, _, span) => todo!(),
-            Pattern::Cons(pattern, pattern1, span) => todo!(),
-            Pattern::Struct(_, items, span) => todo!(),
-            Pattern::Or(pattern, pattern1, span) => todo!(),
+            Pattern::List(patterns, optional_tail, _span) => {
+                let mut subs = vec![];
+                for pat in patterns {
+                    subs.push(self.normalize(pat))
+                }
+                let mut chain = if optional_tail.is_some() {
+                    Pat::Wild
+                } else {
+                    Pat::Con(Con::Nil, vec![])
+                };
+                for sub in subs.iter().rev() {
+                    chain = Pat::Con(Con::Cons, vec![sub.clone(), chain])
+                }
+                chain
+            }
+            Pattern::Cons(pattern, pattern1, _span) => Pat::Con(
+                Con::Cons,
+                vec![self.normalize(pattern), self.normalize(pattern1)],
+            ),
+            Pattern::Struct(_, _items, _span) => todo_m8!(),
+            Pattern::Or(pattern, pattern1, _span) => Pat::Or(
+                Box::new(self.normalize(pattern)),
+                Box::new(self.normalize(pattern1)),
+            ),
         }
     }
 
@@ -1385,6 +1440,7 @@ impl Checker {
         match resolved_ty.kind {
             TyKind::Unit => Some(vec![(Con::Unit, vec![])]),
             TyKind::Bool => Some(vec![(Con::Bool(true), vec![]), (Con::Bool(false), vec![])]),
+            TyKind::Tuple(ts) => Some(vec![(Con::Tuple(ts.len()), ts.to_vec())]),
             TyKind::List(elem) => Some(vec![
                 (Con::Nil, vec![]),
                 (
@@ -1394,14 +1450,14 @@ impl Checker {
             ]),
             TyKind::Named(name, elements) => {
                 if let Some(decl) = self.program.decls.get(&name) {
-                    match *decl {
+                    match decl {
                         Decl::Type(gens, variants) => {
                             // type param name -> the concrete type that filled it
-                            let map: HashMap<Name, Ty> = generics
+                            let map: HashMap<Name, Ty> = gens
                                 .params
                                 .iter()
-                                .zip(args.iter())
-                                .map(|(p, a)| (p.name.clone(), a.as_ref().clone()))
+                                .zip(elements.iter())
+                                .map(|(p, a)| (p.name.clone(), a.clone()))
                                 .collect();
                             Some(
                                 variants

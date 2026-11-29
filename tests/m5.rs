@@ -538,7 +538,7 @@ fn an_omitted_result_type_and_a_missing_else_are_named() {
 fn a_block_that_ends_by_returning_is_diverging() {
     let src = "fn f(x: Int) -> Int = { if x > 0 { return 1; }; return 2; };\
         fn main() -> Int = f(0);";
-    let result = check_program(&src);
+    let result = check_program(src);
     assert!(result.is_ok(), "{result:#?}");
 }
 

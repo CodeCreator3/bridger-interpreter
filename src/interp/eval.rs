@@ -879,14 +879,13 @@ impl Interpreter {
         // With no arguments, a name that is Int, Bool, String, or a declared type or struct is the type itself,
         // a Value::Type, which M8’s associated calls use as a receiver.
 
-        if args.is_empty() {
-            if name == "Int"
+        if args.is_empty()
+            && (name == "Int"
                 || name == "Bool"
                 || name == "String"
-                || self.program.decls.contains_key(name)
-            {
-                return Ok(Value::Type(name.clone()));
-            }
+                || self.program.decls.contains_key(name))
+        {
+            return Ok(Value::Type(name.clone()));
         }
 
         // Any other declared name that is not a constructor is NotAFunction, with found the named type type N.
@@ -900,23 +899,20 @@ impl Interpreter {
         let mut found = false;
 
         for decl in self.program.decls.values() {
-            match decl.clone() {
-                Decl::Type(_, variants) => {
-                    for variant in variants {
-                        if variant.name == *name {
-                            found = true;
-                            if (variant.fields.len() != vals.len()) {
-                                return Err(Control::Raise(RuntimeError::ArityMismatch {
-                                    expected: variant.fields.len(),
-                                    found: vals.len(),
-                                    span: *span,
-                                }));
-                            }
-                            break;
+            if let Decl::Type(_, variants) = decl {
+                for variant in variants {
+                    if variant.name == *name {
+                        found = true;
+                        if variant.fields.len() != vals.len() {
+                            return Err(Control::Raise(RuntimeError::ArityMismatch {
+                                expected: variant.fields.len(),
+                                found: vals.len(),
+                                span: *span,
+                            }));
                         }
+                        break;
                     }
                 }
-                _ => (),
             }
         }
 
@@ -938,7 +934,7 @@ impl Interpreter {
     }
     fn e_match(
         &mut self,
-        e: &Box<Expr>,
+        e: &Expr,
         arms: &Vec<Arm>,
         span: &Span,
         env: &Env,
@@ -955,7 +951,7 @@ impl Interpreter {
                 for binding in bindings {
                     extended_env = extended_env.extend(binding.0, binding.1)
                 }
-                let mut guard_output;
+                let guard_output;
                 if arm.guard.is_none() {
                     guard_output = true
                 } else {
@@ -963,12 +959,16 @@ impl Interpreter {
                     if let Value::Bool(b) = guard {
                         guard_output = b
                     } else {
-                        return Err(Control::Raise(RuntimeError::TypeError { expected: Ty::bool(), found: type_of(&guard), span: arm.guard.as_ref().unwrap().span() }))
+                        return Err(Control::Raise(RuntimeError::TypeError {
+                            expected: Ty::bool(),
+                            found: type_of(&guard),
+                            span: arm.guard.as_ref().unwrap().span(),
+                        }));
                     }
                 }
                 if guard_output {
                     matched_optional = Some(arm);
-                    break
+                    break;
                 }
             }
         }
@@ -976,7 +976,9 @@ impl Interpreter {
         if let Some(matched) = matched_optional {
             self.eval_expr(&matched.body, &extended_env)
         } else {
-            Err(Control::Raise(RuntimeError::NonExhaustiveMatch { span: *span }))
+            Err(Control::Raise(RuntimeError::NonExhaustiveMatch {
+                span: *span,
+            }))
         }
 
         // A value that does not fit is an ordinary result that sends
@@ -1003,26 +1005,34 @@ impl Interpreter {
         match p {
             Pattern::Wild(_) => Some(vec![]),
             Pattern::Lit(lit, _) => match v {
-                Value::Bool(b) => if Lit::Bool(*b) == *lit {
-                    Some(vec![])
-                } else {
-                    None
-                },
-                Value::Int(i) => if Lit::Int(*i) == *lit {
-                    Some(vec![])
-                } else {
-                    None
-                },
-                Value::Str(s) => if Lit::Str(s.to_string()) == *lit {
-                    Some(vec![])
-                } else {
-                    None
-                },
-                Value::Unit => if Lit::Unit == *lit {
-                    Some(vec![])
-                } else {
-                    None
-                },
+                Value::Bool(b) => {
+                    if Lit::Bool(*b) == *lit {
+                        Some(vec![])
+                    } else {
+                        None
+                    }
+                }
+                Value::Int(i) => {
+                    if Lit::Int(*i) == *lit {
+                        Some(vec![])
+                    } else {
+                        None
+                    }
+                }
+                Value::Str(s) => {
+                    if Lit::Str(s.to_string()) == *lit {
+                        Some(vec![])
+                    } else {
+                        None
+                    }
+                }
+                Value::Unit => {
+                    if Lit::Unit == *lit {
+                        Some(vec![])
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             },
             Pattern::Var(name, _) => Some(vec![(name.clone(), v.clone())]),
@@ -1032,12 +1042,12 @@ impl Interpreter {
                         return None;
                     }
                     let mut bindings = vec![];
-                    
+
                     for (pattern, val) in patterns.iter().zip(v_values.iter()) {
                         if let Some(binding) = Self::match_pattern(pattern, val) {
                             bindings.extend(binding);
                         } else {
-                            return None
+                            return None;
                         }
                     }
                     Some(bindings)
@@ -1055,7 +1065,7 @@ impl Interpreter {
                         if let Some(binding) = Self::match_pattern(pattern, value) {
                             bindings.extend(binding);
                         } else {
-                            return None
+                            return None;
                         }
                     }
                     Some(bindings)
@@ -1066,7 +1076,7 @@ impl Interpreter {
             Pattern::List(patterns, rest_option, _) => {
                 if let Value::List(list) = v {
                     if let Some(name) = rest_option {
-                        if patterns.len() >= list.len() {
+                        if patterns.len() <= list.len() {
                             let mut bindings = vec![];
                             let mut remaining_list = list;
                             for pattern in patterns {
@@ -1075,7 +1085,7 @@ impl Interpreter {
                                 if let Some(binding) = Self::match_pattern(pattern, head) {
                                     bindings.extend(binding);
                                 } else {
-                                    return None
+                                    return None;
                                 }
                             }
                             bindings.push((name.clone(), Value::List(remaining_list.clone())));
@@ -1092,7 +1102,7 @@ impl Interpreter {
                             if let Some(binding) = Self::match_pattern(pattern, value) {
                                 bindings.extend(binding)
                             } else {
-                                return None
+                                return None;
                             }
                         }
                         Some(bindings)
@@ -1101,41 +1111,39 @@ impl Interpreter {
                     None
                 }
             }
-            Pattern::Cons(pattern, pattern1, _) => if let Value::List(list) = v {
-                if let Some((head, tail)) = list.uncons() {
-                    let mut bindings = vec![];
-                    if let Some(binding) = Self::match_pattern(pattern, head) {
-                        bindings.extend(binding)
-                    } else {
-                        return None
-                    }
+            Pattern::Cons(pattern, pattern1, _) => {
+                if let Value::List(list) = v {
+                    if let Some((head, tail)) = list.uncons() {
+                        let mut bindings = vec![];
+                        if let Some(binding) = Self::match_pattern(pattern, head) {
+                            bindings.extend(binding)
+                        } else {
+                            return None;
+                        }
 
-                    if let Some(binding) = Self::match_pattern(pattern1, &Value::List(tail.clone())) {
-                        bindings.extend(binding)
-                    } else {
-                        return None
-                    }
+                        if let Some(binding) =
+                            Self::match_pattern(pattern1, &Value::List(tail.clone()))
+                        {
+                            bindings.extend(binding)
+                        } else {
+                            return None;
+                        }
 
-                    Some(bindings)
+                        Some(bindings)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                None
-            },
-            Pattern::Struct(_, items, _) => todo_m8!(),
+            }
+            Pattern::Struct(_, _items, _) => todo_m8!(),
             Pattern::Or(pattern, pattern1, _) => {
-                if let Some(binding) = Self::match_pattern(pattern, v) {
-                    Some(binding)
-                } else if let Some(binding) = Self::match_pattern(pattern1, v) {
-                    Some(binding)
-                } else {
-                    None
-                }
-            },
+                Self::match_pattern(pattern, v).or_else(|| Self::match_pattern(pattern1, v))
+            }
         }
     }
-    fn e_try(&mut self, e: &Box<Expr>, span: &Span, env: &Env) -> Result<Value, Control> {
+    fn e_try(&mut self, e: &Expr, span: &Span, env: &Env) -> Result<Value, Control> {
         let val = self.eval_expr(e, env)?;
         match val.clone() {
             Value::Ctor(name, vals) => {
@@ -1144,10 +1152,14 @@ impl Interpreter {
                 } else if name == "None" || name == "Err" {
                     Err(Control::Return(val))
                 } else {
-                    Err(Control::Raise(RuntimeError::NonExhaustiveMatch { span: *span }))
+                    Err(Control::Raise(RuntimeError::NonExhaustiveMatch {
+                        span: *span,
+                    }))
                 }
             }
-            _ => Err(Control::Raise(RuntimeError::NonExhaustiveMatch { span: *span }))
+            _ => Err(Control::Raise(RuntimeError::NonExhaustiveMatch {
+                span: *span,
+            })),
         }
         // Try returns the argument of an Ok or Some.
 
