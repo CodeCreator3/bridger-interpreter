@@ -77,9 +77,9 @@ impl Interpreter {
             Expr::Try(e, span) => self.e_try(e, span, env),
 
             // ---- M8: objects ----
-            Expr::Struct(..) => todo_m8!("E-Struct"),
-            Expr::Field(..) => todo_m8!("E-Field (struct field access)"),
-            Expr::Method(..) => todo_m8!("E-Method (head-type dispatch)"),
+            Expr::Struct(name, fields, span) => self.e_struct(name, fields, span, env),
+            Expr::Field(stct, name, span) => self.e_field(stct, name, span, env),
+            Expr::Method(stct, name, args, span) => self.e_method(stct, name, args, span, env),
         }
     }
     fn literal(lit: &Lit, _span: &Span, _env: &Env) -> Result<Value, Control> {
@@ -1119,6 +1119,15 @@ impl Interpreter {
         }
     }
     fn e_try(&mut self, e: &Expr, span: &Span, env: &Env) -> Result<Value, Control> {
+        // The evaluator’s Try arm changes only for an Err.
+
+        // If conversions holds a method at the ?’s span, run its body with its parameter bound to the Err’s payload,
+        // in a scope built from env.root() and between enter_call and leave_call, and return the result inside a new Err.
+
+        // With no entry, the payload passes through unchanged, which is what a program run unchecked does.
+
+        todo_m8();
+
         let val = self.eval_expr(e, env)?;
         match val.clone() {
             Value::Ctor(name, vals) => {
@@ -1142,5 +1151,98 @@ impl Interpreter {
         // so the enclosing function’s call handles it.
 
         // Any other value is NonExhaustiveMatch at the ?.
+    }
+
+    fn e_struct(
+        &mut self,
+        name: &Name,
+        fields: &Vec<(Name, Expr)>,
+        span: &Span,
+        env: &Env,
+    ) -> Result<Value, Control> {
+        // Struct evaluates the field expressions in the order the literal writes them, before any check.
+
+        // It then reports, at the literal, a field named twice (DuplicateField), a name whose declaration is not a struct (NotAStruct),
+        // the first declared field the literal omits (MissingField), and a field the declaration lacks (NoSuchField).
+
+        // The value holds the fields in the declaration’s order, so Pos { y: 2, x: 1 } and Pos { x: 1, y: 2 } are one value.
+        todo_m8!()
+    }
+    fn e_field(
+        &mut self,
+        stct: &Expr,
+        name: &Name,
+        span: &Span,
+        env: &Env,
+    ) -> Result<Value, Control> {
+        // Field evaluates its receiver and returns the named field.
+
+        // A value with no such field, including any value that is not a struct, is NoSuchField at the access.
+        todo_m8!()
+    }
+    fn e_method(
+        &mut self,
+        stct: &Expr,
+        name: &Name,
+        args: &Vec<Expr>,
+        span: &Span,
+        env: &Env,
+    ) -> Result<Value, Control> {
+        // Method evaluates the receiver, then the arguments left to right.
+
+        // The method to run is the one conversions holds at the call’s span, if there is one, and otherwise the one methods
+        // holds under the receiver’s head key, which head_key from the head module gives, and the method’s name.
+
+        // With a method in hand:
+        // A receiver that is a Value::Type makes the call an associated call.
+        // A method with self called that way is NoReceiver, and one without self called on a value is NotAMethod,
+        // with ty the receiver’s head key.
+
+        // A count that differs from the method’s parameters is ArityMismatch.
+
+        // The body runs in a scope built from env.root(), extended with self bound to the receiver when the method takes one,
+        // then with each parameter. It runs between enter_call and leave_call, and a Return from it is the call’s value,
+        // as your Call arm does.
+
+        // With no method from either table, a built-in conformance answers through builtin_method, and anything else is NoSuchMethod.
+
+        // The errors are all at the call.
+        todo_m8!()
+    }
+}
+
+mod head {
+    use crate::ast::Decl;
+    use crate::interp::value::Value;
+    use crate::interp::Interpreter;
+
+    impl Interpreter {
+        /// The key of `v`'s head in `self.methods`: a struct's name, the
+        /// name a `Value::Type` carries, the type that declares a
+        /// constructor, or a built-in head ("Int", "Bool", "String", "()",
+        /// "[]"). A tuple, reference, closure, or relation has no head.
+        pub fn head_key(&self, v: &Value) -> Option<String> {
+            let key = match v {
+                Value::Struct(n, _) | Value::Type(n) => n.clone(),
+                Value::Ctor(c, _) => self.declaring_type(c)?,
+                Value::Int(_) => "Int".to_string(),
+                Value::Bool(_) => "Bool".to_string(),
+                Value::Str(_) => "String".to_string(),
+                Value::Unit => "()".to_string(),
+                Value::List(_) => "[]".to_string(),
+                _ => return None,
+            };
+            Some(key)
+        }
+
+        /// The name of the `type` declaration with a constructor `c`.
+        fn declaring_type(&self, c: &str) -> Option<String> {
+            let declares = |d: &Decl| match d {
+                Decl::Type(_, vs) => vs.iter().any(|x| x.name == c),
+                _ => false,
+            };
+            let (name, _) = self.program.decls.iter().find(|(_, d)| declares(d))?;
+            Some(name.clone())
+        }
     }
 }
