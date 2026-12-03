@@ -213,8 +213,10 @@ impl Checker {
                     Ok(Ty::bool())
                 }
                 BinOp::Concat => {
-                    let val1 = self.check_expr(expr1, ctx, Option::None)?;
-                    let val2 = self.check_expr(expr2, ctx, Option::None)?;
+                    let raw1 = self.check_expr(expr1, ctx, Option::None)?;
+                    let val1 = self.resolve(&raw1);
+                    let raw2 = self.check_expr(expr2, ctx, Option::None)?;
+                    let val2 = self.resolve(&raw2);
                     match val1.clone().kind {
                         TyKind::List(_) => (),
                         TyKind::Str => (),
@@ -345,14 +347,15 @@ impl Checker {
                     // `at` is the statement's span.
                     let (e, at) = match stmt {
                         Stmt::Let(name, val, expr, span) => {
-                            if val.as_ref().is_some() {
-                                self.annotation(val.as_ref().unwrap(), ctx, span)?;
+                            let ann = val
+                                .as_ref()
+                                .map(|v| self.annotation(v, ctx, span))
+                                .transpose()?;
+                            let inferred = self.check_expr(&expr, &cx, ann.as_ref())?;
+                            if let Some(a) = ann.clone() {
+                                self.unify(&inferred, &a, span)?;
                             }
-                            let inferred = self.check_expr(&expr, &cx, val.as_ref())?;
-                            if val.as_ref().is_some() {
-                                self.unify(&inferred, val.as_ref().unwrap(), span)?;
-                            }
-                            cx = cx.extend(name, val.unwrap_or(inferred));
+                            cx = cx.extend(name, ann.unwrap_or(inferred));
                             (expr, span)
                         }
                         Stmt::Expr(expr) => {
@@ -493,11 +496,10 @@ impl Checker {
                     let expected_param = expected_fn
                         .and_then(|(params, _)| params.get(index))
                         .cloned();
-                    let param_type = param
-                        .ty
-                        .clone()
-                        .or(expected_param)
-                        .unwrap_or_else(|| self.fresh_meta());
+                    let param_type = match param.ty.clone() {
+                        Some(t) => self.annotation(&t, &cx, param.span)?,
+                        None => expected_param.unwrap_or_else(|| self.fresh_meta()),
+                    };
                     cx = cx.extend(param.clone().name, param_type.clone());
                     param_tys.push(param_type);
                 }
@@ -751,6 +753,11 @@ impl Checker {
 
             // ---- M7: algebraic data types ----
             Expr::Ctor(name, args, span) => {
+                if args.is_empty() {
+                    if let Some(ty) = self.type_receiver(name) {
+                        return Ok(Ty::named(name.clone(), vec![ty]));
+                    }
+                }
                 // Ctor looks the name up as the table says, with the wrong-arity report made before any argument is checked.
                 let found = self.program.decls.iter().find_map(|(parent, decl)| {
                     if let Decl::Type(generics, variants) = decl {
@@ -870,8 +877,6 @@ impl Checker {
                 // Before M8, find_from always gives None, so one arm is right at both milestones, and when the error types already
                 // agree nothing is recorded, so a program from M7 checks and runs as it did.
 
-                todo_m8();
-
                 // ? checks its operand with no expected type.
 
                 let val = self.check_expr(e, ctx, None)?;
@@ -896,9 +901,13 @@ impl Checker {
                                         let e = &args[1];
                                         // Then E must unify with E', and if it does not, the result is
                                         // Mismatch { expected: E', found: E, span }.
-                                        self.unify(&e2, e, *span)?;
-                                        if let TyKind::Meta(id) = ret.kind {
-                                            self.note_try_pinned(id);
+                                        if let Some(from) = self.find_from(e, &e2, *span) {
+                                            self.record_conversion(*span, from);
+                                        } else {
+                                            self.unify(&e2, e, *span)?;
+                                            if let TyKind::Meta(id) = ret.kind {
+                                                self.note_try_pinned(id);
+                                            }
                                         }
                                         // The form’s type is T.
                                         self.record(*span, args[0].clone());
@@ -991,7 +1000,61 @@ impl Checker {
 
                 // A field the declaration lacks is NoSuchField, at its value.
 
-                todo_m8!()
+                if let Some(found_struct) = self.struct_decl(name) {
+                    let mut names = vec![];
+                    for field in fields {
+                        if names.contains(&field.0) {
+                            return Err(TyError::DuplicateField {
+                                field: field.0.clone(),
+                                span: field.1.span(),
+                            });
+                        }
+                        names.push(field.0.clone())
+                    }
+                    let mut required_names = vec![];
+                    for required_field in found_struct.clone().1 {
+                        required_names.push(required_field.name.clone());
+                        if !names.contains(&required_field.name) {
+                            return Err(TyError::MissingField {
+                                field: required_field.name,
+                                span: *span,
+                            });
+                        }
+                    }
+                    let (lit_type, map) =
+                        self.instantiate_struct(name, &found_struct.0, expected, *span)?;
+                    let mut vals = vec![];
+                    for field in fields {
+                        let mut decl_ty = None;
+                        for struct_field in found_struct.clone().1 {
+                            if struct_field.name == *field.0 {
+                                decl_ty = Some(struct_field.ty)
+                            }
+                        }
+                        let field_ty = decl_ty.unwrap().substitute(&map);
+                        let val = self.check_expr(&field.1, ctx, Some(&field_ty))?;
+                        vals.push(val);
+                    }
+                    for field in fields {
+                        if !required_names.contains(&field.0) {
+                            return Err(TyError::NoSuchField {
+                                field: field.0.clone(),
+                                span: field.1.span(),
+                            });
+                        }
+                    }
+                    Ok(lit_type)
+                } else if self.decl(name).is_some() {
+                    Err(TyError::NotAStruct {
+                        name: (*name).clone(),
+                        span: *span,
+                    })
+                } else {
+                    Err(TyError::UnknownType {
+                        name: (*name).clone(),
+                        span: *span,
+                    })
+                }
             }
             Expr::Field(stct, name, span) => {
                 // Field infers the receiver’s type and resolves it.
@@ -1001,7 +1064,42 @@ impl Checker {
 
                 // An unsolved inference variable goes to M5’s undetermined, and any other type is FieldOfNonStruct { field, found, span }.
 
-                todo_m8!("T-Field")
+                let reciever = self.check_expr(stct, ctx, None)?;
+                let reciever = self.resolve(&reciever);
+                let kind = reciever.kind.clone();
+                match kind {
+                    TyKind::Named(struct_name, type_fields) => {
+                        if let Some((gens, fields)) = self.struct_decl(&struct_name) {
+                            let map = gens
+                                .params
+                                .iter()
+                                .zip(type_fields.iter())
+                                .map(|(p, a)| (p.name.clone(), a.clone()))
+                                .collect();
+                            for field in fields {
+                                if field.name == *name {
+                                    return Ok(field.ty.substitute(&map));
+                                }
+                            }
+                            Err(TyError::NoSuchField {
+                                field: (*name).clone(),
+                                span: *span,
+                            })
+                        } else {
+                            Err(TyError::FieldOfNonStruct {
+                                field: (*name).clone(),
+                                found: reciever.clone(),
+                                span: *span,
+                            })
+                        }
+                    }
+                    TyKind::Meta(_) => Ok(self.undetermined(*span)?),
+                    _ => Err(TyError::FieldOfNonStruct {
+                        field: (*name).clone(),
+                        found: reciever.clone(),
+                        span: *span,
+                    }),
+                }
             }
             Expr::Method(stct, name, args, span) => {
                 // Method first decides what the receiver is.
@@ -1026,7 +1124,94 @@ impl Checker {
                 // instance than the receiver’s and registers the impl’s own bounds. Then check the count (ArityMismatch) and
                 // each argument against its parameter type. The call’s type is the result type.
 
-                todo_m8!("T-Method (dispatch on the receiver's type; bounds)")
+                let bare = match stct.as_ref() {
+                    Expr::Var(n, _) => Some(n),
+                    Expr::Ctor(n, a, _) if a.is_empty() => Some(n),
+                    _ => None,
+                };
+
+                if let Some(name) = bare {
+                    if self.type_params.contains(name) {
+                        return Err(TyError::TypeParamCall {
+                            name: name.clone(),
+                            span: *span,
+                        });
+                    }
+                }
+
+                let reciever = self.check_expr(stct, ctx, None)?;
+                let bare_name = match stct.as_ref() {
+                    Expr::Var(n, _) => Some(n),
+                    Expr::Ctor(n, args, _) if args.is_empty() => Some(n),
+                    _ => None,
+                };
+                let (resolved, is_associated) = if let Some(struct_name) = bare_name {
+                    if let Some(ty) = self.type_receiver(struct_name) {
+                        (ty, true)
+                    } else {
+                        (self.resolve(&reciever), false)
+                    }
+                } else {
+                    (self.resolve(&reciever), false)
+                };
+                if let TyKind::Meta(_) = resolved.kind {
+                    return self.undetermined(*span);
+                }
+                if let Some(found) = self.find_method(&resolved, name, args, ctx, *span)? {
+                    if found.has_self {
+                        if is_associated {
+                            return Err(TyError::NoReceiver {
+                                method: (*name).clone(),
+                                span: *span,
+                            });
+                        }
+                    } else {
+                        if !is_associated {
+                            return Err(TyError::NotAMethod {
+                                method: (*name).clone(),
+                                ty: found.ty,
+                                is_param: found.is_param,
+                                span: *span,
+                            });
+                        }
+                    }
+                    let (param_tys, result_ty) = self.method_sig(&found, &resolved, name, *span)?;
+                    if args.len() != param_tys.len() {
+                        return Err(TyError::ArityMismatch {
+                            callee: (*name).clone(),
+                            expected: param_tys.len(),
+                            found: args.len(),
+                            span: *span,
+                        });
+                    }
+                    for (arg, param) in args.iter().zip(param_tys) {
+                        self.check_expr(arg, ctx, Some(&param))?;
+                    }
+                    Ok(result_ty)
+                } else {
+                    let mut struct_name_found = None;
+                    let field_not_method = match resolved.kind {
+                        TyKind::Named(s, _) => {
+                            struct_name_found = Some(s.clone());
+                            self.struct_decl(&s)
+                                .map(|(_, f)| f.iter().any(|fd| fd.name == *name))
+                                .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    if field_not_method {
+                        Err(TyError::FieldNotMethod {
+                            field: (*name).clone(),
+                            ty: struct_name_found.unwrap(),
+                            span: *span,
+                        })
+                    } else {
+                        Err(TyError::NoSuchMethod {
+                            method: (*name).clone(),
+                            span: *span,
+                        })
+                    }
+                }
             }
         })();
         let result = result.and_then(|ty| {
@@ -1165,13 +1350,42 @@ impl Checker {
                 ctx_cur = self.check_pattern(pattern1, &Ty::list(elem.clone()), &ctx_cur, bound)?;
                 Ok(ctx_cur)
             }
-            Pattern::Struct(name, _items, span) => match self.program.decls.get(name) {
-                Some(Decl::Struct(_, _)) => todo_m8!(),
-                _ => Err(TyError::NotAStruct {
-                    name: name.clone(),
-                    span: *span,
-                }),
-            },
+            Pattern::Struct(name, pattern_fields, span) => {
+                let mut names = vec![];
+                for (name, _) in pattern_fields {
+                    if names.contains(name) {
+                        return Err(TyError::DuplicateField {
+                            field: name.clone(),
+                            span: *span,
+                        });
+                    }
+                    names.push(name.clone());
+                }
+                let fields = self.struct_decl(name).map(|(_, f)| f);
+                match fields {
+                    Some(fields) => {
+                        self.unify(scrut_ty, &Ty::named(name.clone(), vec![]), *span)?;
+                        let mut ctx_cur = ctx.clone();
+                        for pattern_field in pattern_fields {
+                            for field in &fields {
+                                if pattern_field.0 == field.name {
+                                    ctx_cur = self.check_pattern(
+                                        &pattern_field.1,
+                                        &field.ty,
+                                        &ctx_cur,
+                                        bound,
+                                    )?;
+                                }
+                            }
+                        }
+                        Ok(ctx_cur)
+                    }
+                    None => Err(TyError::NotAStruct {
+                        name: name.clone(),
+                        span: *span,
+                    }),
+                }
+            }
             Pattern::Or(pattern, pattern1, span) => {
                 let mut bound1 = bound.clone();
                 let left = self.check_pattern(pattern, scrut_ty, ctx, &mut bound1)?;
@@ -1208,6 +1422,9 @@ impl Checker {
                     }
                 }
 
+                // The alternatives both bind the same names alike, so the whole
+                // `|` binds them too: hand them back to the enclosing pattern.
+                *bound = bound1.clone();
                 Ok(left)
             }
         }
@@ -1482,7 +1699,24 @@ impl Checker {
                 Con::Cons,
                 vec![self.normalize(pattern), self.normalize(pattern1)],
             ),
-            Pattern::Struct(_, _items, _span) => todo_m8!(),
+            Pattern::Struct(name, fields, _span) => {
+                let mut pats = vec![];
+                if let Some(decl_fields) = self.struct_decl(name).map(|(_, f)| f) {
+                    for df in &decl_fields {
+                        let pat = fields
+                            .iter()
+                            .find(|f| f.0 == df.name)
+                            .map(|f| self.normalize(&f.1))
+                            .unwrap_or(Pat::Wild);
+                        pats.push(pat);
+                    }
+                } else {
+                    for field in fields {
+                        pats.push(self.normalize(&field.1));
+                    }
+                }
+                Pat::Con(Con::Struct(name.clone()), pats)
+            }
             Pattern::Or(pattern, pattern1, _span) => Pat::Or(
                 Box::new(self.normalize(pattern)),
                 Box::new(self.normalize(pattern1)),
@@ -1529,6 +1763,19 @@ impl Checker {
                                     })
                                     .collect(),
                             )
+                        }
+                        Decl::Struct(gens, fields) => {
+                            let map: HashMap<Name, Ty> = gens
+                                .params
+                                .iter()
+                                .zip(elements.iter())
+                                .map(|(p, a)| (p.name.clone(), a.clone()))
+                                .collect();
+                            let mut types = vec![];
+                            for field in fields {
+                                types.push(field.ty.substitute(&map))
+                            }
+                            Some(vec![(Con::Struct(name), types)])
                         }
                         _ => None,
                     }

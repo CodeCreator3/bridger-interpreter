@@ -32,6 +32,7 @@ use super::{Control, Env, Value};
 use crate::ast::{
     Arm, BinOp, Decl, Expr, LambdaParam, Lit, Pattern, QArg, Query, Rel, Span, Stmt, UnOp,
 };
+use crate::interp::prelude::builtin_method;
 use crate::interp::value::{uncomparable, List};
 use crate::interp::Closure;
 use crate::interp::Name;
@@ -952,7 +953,7 @@ impl Interpreter {
                     extended_env = extended_env.extend(binding.0, binding.1)
                 }
                 let guard_output;
-                if let Some(guard_expr) = arm.guard {
+                if let Some(guard_expr) = arm.guard.clone() {
                     let guard = self.eval_expr(&guard_expr, &extended_env)?;
                     if let Value::Bool(b) = guard {
                         guard_output = b
@@ -1112,25 +1113,60 @@ impl Interpreter {
                     None
                 }
             }
-            Pattern::Struct(_, _items, _) => todo_m8!(),
+            Pattern::Struct(name, fields, _) => {
+                if let Value::Struct(struct_name, struct_fields) = v {
+                    if name == struct_name {
+                        let mut bindings = vec![];
+                        for field in fields {
+                            let mut matched = false;
+                            for struct_field in (**struct_fields).iter() {
+                                if field.0 == struct_field.0 {
+                                    matched = true;
+                                    bindings.extend(Self::match_pattern(&field.1, &struct_field.1)?)
+                                }
+                            }
+                            if !matched {
+                                return None;
+                            }
+                        }
+                        Some(bindings)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             Pattern::Or(pattern, pattern1, _) => {
                 Self::match_pattern(pattern, v).or_else(|| Self::match_pattern(pattern1, v))
             }
         }
     }
     fn e_try(&mut self, e: &Expr, span: &Span, env: &Env) -> Result<Value, Control> {
-        // The evaluator’s Try arm changes only for an Err.
-
-        // If conversions holds a method at the ?’s span, run its body with its parameter bound to the Err’s payload,
-        // in a scope built from env.root() and between enter_call and leave_call, and return the result inside a new Err.
-
-        // With no entry, the payload passes through unchanged, which is what a program run unchecked does.
-
-        todo_m8();
-
         let val = self.eval_expr(e, env)?;
         match val.clone() {
             Value::Ctor(name, vals) => {
+                // The evaluator’s Try arm changes only for an Err.
+
+                // If conversions holds a method at the ?’s span, run its body with its parameter bound to the Err’s payload,
+                // in a scope built from env.root() and between enter_call and leave_call, and return the result inside a new Err.
+
+                // With no entry, the payload passes through unchanged, which is what a program run unchecked does.
+                if name == "Err" {
+                    let method = self.conversions.get(span).cloned();
+                    if let Some(method) = method {
+                        let scope = env
+                            .root()
+                            .extend(method.params[0].name.clone(), vals[0].clone());
+                        self.enter_call(*span)?;
+                        let result = self.eval_expr(&method.body, &scope)?;
+                        self.leave_call();
+                        return Err(Control::Return(Value::Ctor(
+                            "Err".to_string(),
+                            Rc::from([result]),
+                        )));
+                    }
+                }
                 if name == "Ok" || name == "Some" {
                     Ok(vals[0].clone())
                 } else if name == "None" || name == "Err" {
@@ -1166,7 +1202,69 @@ impl Interpreter {
         // the first declared field the literal omits (MissingField), and a field the declaration lacks (NoSuchField).
 
         // The value holds the fields in the declaration’s order, so Pos { y: 2, x: 1 } and Pos { x: 1, y: 2 } are one value.
-        todo_m8!()
+        let mut fields_evaled = vec![];
+
+        for field in fields {
+            fields_evaled.push((field.0.clone(), self.eval_expr(&field.1, env)?))
+        }
+
+        let mut names = vec![];
+
+        for (name, _) in &fields_evaled {
+            if names.contains(name) {
+                return Err(Control::Raise(RuntimeError::DuplicateField {
+                    field: name.clone(),
+                    span: *span,
+                }));
+            } else {
+                names.push(name.clone())
+            }
+        }
+
+        if let Some(decl) = self.program.decls.get(name) {
+            if let Decl::Struct(_gens, fields) = decl {
+                let mut struct_names = vec![];
+                for field in fields {
+                    if !names.contains(&field.name) {
+                        return Err(Control::Raise(RuntimeError::MissingField {
+                            field: field.name.clone(),
+                            span: *span,
+                        }));
+                    }
+                    struct_names.push(field.name.clone())
+                }
+
+                for name in names {
+                    if !struct_names.contains(&name) {
+                        return Err(Control::Raise(RuntimeError::NoSuchField {
+                            field: name,
+                            span: *span,
+                        }));
+                    }
+                }
+
+                let mut result_fields = vec![];
+
+                for name in struct_names {
+                    for field in &fields_evaled {
+                        if field.0 == name {
+                            result_fields.push(field.clone());
+                        }
+                    }
+                }
+                Ok(Value::Struct(name.clone(), Rc::from(result_fields)))
+            } else {
+                Err(Control::Raise(RuntimeError::NotAStruct {
+                    name: name.clone(),
+                    span: *span,
+                }))
+            }
+        } else {
+            Err(Control::Raise(RuntimeError::NotAStruct {
+                name: name.clone(),
+                span: *span,
+            }))
+        }
     }
     fn e_field(
         &mut self,
@@ -1178,7 +1276,23 @@ impl Interpreter {
         // Field evaluates its receiver and returns the named field.
 
         // A value with no such field, including any value that is not a struct, is NoSuchField at the access.
-        todo_m8!()
+        let stct_val = self.eval_expr(stct, env)?;
+        if let Value::Struct(_, fields) = stct_val {
+            for field in (*fields).iter() {
+                if field.0 == *name {
+                    return Ok(field.1.clone());
+                }
+            }
+            Err(Control::Raise(RuntimeError::NoSuchField {
+                field: (*name).clone(),
+                span: *span,
+            }))
+        } else {
+            Err(Control::Raise(RuntimeError::NoSuchField {
+                field: (*name).clone(),
+                span: *span,
+            }))
+        }
     }
     fn e_method(
         &mut self,
@@ -1207,7 +1321,89 @@ impl Interpreter {
         // With no method from either table, a built-in conformance answers through builtin_method, and anything else is NoSuchMethod.
 
         // The errors are all at the call.
-        todo_m8!()
+        let reciever = self.eval_expr(stct, env)?;
+        let mut args_evaled = vec![];
+        for arg in args {
+            args_evaled.push(self.eval_expr(arg, env)?)
+        }
+        let found_method;
+        let mut optional_head_key = None;
+        if let Some(method) = self.conversions.get(span) {
+            found_method = method.clone();
+        } else {
+            let head_key = self.head_key(&reciever);
+            let from_methods = match &head_key {
+                Some(hk) => self.methods.get(&((*hk).clone(), (*name).clone())),
+                None => None,
+            };
+            match from_methods {
+                Some(method) => {
+                    found_method = method.clone();
+                    optional_head_key = head_key;
+                }
+                None => {
+                    if let Some(id) = builtin_method(&reciever, name) {
+                        args_evaled.insert(0, reciever);
+                        return Ok(self.eval_prelude(id, args_evaled, *span)?);
+                    }
+                    return Err(Control::Raise(RuntimeError::NoSuchMethod {
+                        method: (*name).clone(),
+                        span: *span,
+                    }));
+                }
+            }
+        }
+
+        match reciever {
+            Value::Type(_) => {
+                if found_method.has_self {
+                    return Err(Control::Raise(RuntimeError::NoReceiver {
+                        method: (*name).clone(),
+                        span: *span,
+                    }));
+                }
+            }
+            _ => {
+                if !found_method.has_self {
+                    return Err(Control::Raise(RuntimeError::NotAMethod {
+                        method: (*name).clone(),
+                        ty: optional_head_key.unwrap(),
+                        span: *span,
+                    }));
+                }
+            }
+        }
+
+        if args_evaled.len() != found_method.params.len() {
+            return Err(Control::Raise(RuntimeError::ArityMismatch {
+                expected: found_method.params.len(),
+                found: args_evaled.len(),
+                span: *span,
+            }));
+        }
+
+        let mut scope = env.root();
+
+        if found_method.has_self {
+            scope = scope.extend("self".to_string(), reciever)
+        }
+
+        for (param, arg) in found_method.params.iter().zip(args_evaled) {
+            scope = scope.extend(param.name.clone(), arg)
+        }
+
+        self.enter_call(*span)?;
+        let result = self.eval_expr(&found_method.body, &scope);
+        let val = match result {
+            Result::Err(v) => match v {
+                Control::Return(val) => Ok(val),
+                _ => Err(v),
+            },
+            val => val,
+        };
+        self.leave_call();
+
+        val
     }
 }
 

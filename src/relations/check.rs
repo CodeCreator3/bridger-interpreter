@@ -192,6 +192,9 @@ fn reached_fns(term: &Expr, program: &Program) -> Vec<Name> {
         if let Some(Decl::Fn(_, _, _, body)) = program.decls.get(&f) {
             push_callees(body, program, &mut out);
         }
+        for (body, _) in calls::method_bodies(program, &f) {
+            push_callees(body, program, &mut out);
+        }
     }
     out
 }
@@ -204,6 +207,11 @@ fn push_callees(e: &Expr, program: &Program, out: &mut Vec<Name>) {
                     out.push(name.clone());
                 }
             }
+        }
+        if let Some(key) = calls::method_callee(program, sub) {
+            if !out.contains(&key) {
+                out.push(key.clone())
+            };
         }
     }
 }
@@ -227,6 +235,19 @@ fn calls_itself(f: &Name, program: &Program) -> bool {
                             && !seen.contains(name)
                         {
                             seen.push(name.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            for (body, _) in calls::method_bodies(program, &g) {
+                for sub in all_subexprs(body) {
+                    if let Some(key) = calls::method_callee(program, sub) {
+                        if key == *f {
+                            return true;
+                        }
+                        if !seen.contains(&key) {
+                            seen.push(key);
                         }
                     }
                 }
@@ -261,6 +282,7 @@ fn compute_impure(program: &Program) -> HashMap<Name, Vec<Name>> {
         .filter(|(_, d)| matches!(d, Decl::Fn(..)))
         .map(|(n, _)| n.clone())
         .collect();
+    let methods = calls::method_keys(program);
     let mut impure: HashMap<Name, Vec<Name>> = HashMap::new();
     loop {
         let mut next: HashMap<Name, Vec<Name>> = HashMap::new();
@@ -274,6 +296,16 @@ fn compute_impure(program: &Program) -> HashMap<Name, Vec<Name>> {
             }
             if let Some((_, w)) = witness_in(body, &locals, program, &impure) {
                 next.insert(name.clone(), w);
+            }
+        }
+
+        for key in methods.clone() {
+            for (body, _) in calls::method_bodies(program, &key) {
+                let locals = bound_names(body);
+                if let Some((_, w)) = witness_in(body, &locals, program, &impure) {
+                    next.insert(key.clone(), w);
+                    break;
+                }
             }
         }
         if next == impure {
@@ -321,7 +353,6 @@ fn witness_in(
     // With these, a key is a callee like a function: impure when one of its bodies reaches an effect, in a recursive cycle when its
     // bodies reach it again, and named by its key in a witness. Your check_guards also walks every method body in program.impls,
     // since a guard can sit in a method.
-    todo_m8!();
     for sub in all_subexprs(e) {
         let span = sub.span();
         match sub {
@@ -395,6 +426,24 @@ fn witness_in(
             },
             Expr::Var(name, _) if IMPURE_NATIVES.contains(&name.as_str()) => {
                 return Some((span, vec![name.clone()]));
+            }
+            Expr::Method(_, name, _, _) => {
+                if let Some(key) = calls::method_callee(program, sub) {
+                    if let Some(witness) = impure.get(&key) {
+                        let mut witness = witness.clone();
+                        witness.insert(0, ".".to_owned() + &name.clone());
+                        return Some((span, witness));
+                    }
+                }
+            }
+            Expr::Try(_, span) => {
+                if let Some(key) = calls::method_callee(program, sub) {
+                    if let Some(witness) = impure.get(&key) {
+                        let mut witness = witness.clone();
+                        witness.insert(0, ".from".to_string());
+                        return Some((*span, witness));
+                    }
+                }
             }
             _ => {}
         }
