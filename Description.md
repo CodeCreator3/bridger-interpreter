@@ -1,166 +1,282 @@
 ```
-$ cat calc.brg
-type Calc = Num(Int) | Add(Calc, Calc) | Div(Calc, Calc);
+$ cat media.brg
+struct Book { title: String, pages: Int }
+struct Song { title: String, secs: Int }
 
-fn result(e: Calc) -> Result<Int, String> = match e {
-    Num(n) => Ok(n),
-    Add(l, r) => Ok(result(l)? + result(r)?),
-    Div(l, r) => {
-        let d = result(r)?;
-        if d == 0 { Err("divide by zero") } else { Ok(result(l)? / d) }
-    },
-};
+trait Describe { fn describe(self) -> String; }
 
-fn main() {
-    println(result(Add(Num(1), Div(Num(8), Num(2)))));
-    println(result(Div(Num(1), Add(Num(0), Num(0)))));
+impl Book {
+    fn new(title: String, pages: Int) -> Self =
+        Book { title: title, pages: pages };
+}
+impl Describe for Book {
+    fn describe(self) -> String =
+        self.title ++ ", " ++ to_string(self.pages) ++ " pp.";
+}
+impl Describe for Song {
+    fn describe(self) -> String =
+        self.title ++ " (" ++ to_string(self.secs) ++ " s)";
 }
 
-$ cargo run -q --features m7 -- calc.brg
-Ok(5)
-Err("divide by zero")
+fn catalogue<T: Describe>(xs: [T]) -> [String] =
+    map(xs, |x: T| x.describe());
+
+fn main() {
+    println(catalogue([Book.new("Dune", 412), Book.new("Emma", 474)]));
+    println(catalogue([Song { title: "Blue", secs: 191 }]));
+}
+
+$ cargo run -q --features m8 -- media.brg
+["Dune, 412 pp.", "Emma, 474 pp."]
+["Blue (191 s)"]
 ```
 
 ```
-$ cat gap.brg
-type Calc = Num(Int) | Add(Calc, Calc) | Div(Calc, Calc);
+struct Pos { x: Int, y: Int }
+type Light = Red | Amber | Green;
 
-fn size(e: Calc) -> Int = match e {
-    Num(_) => 1,
-    Add(l, r) => 1 + size(l) + size(r),
-};
+impl Pos {
+    fn zero() -> Pos = Pos { x: 0, y: 0 };
+    fn sum(self) -> Int = self.x + self.y;
+    fn shift(self, d: Int) -> Self = Pos { x: self.x + d, y: self.y + d };
+}
+impl Light {
+    fn advance(self) -> Light =
+        match self { Red => Green, Green => Amber, Amber => Red };
+}
+```
+```
+struct Log { lines: [String] }
 
-fn main() {
-    println("start");
-    println(size(Num(1)));
+trait Record<T> { fn record(self, x: T) -> Log; }
+
+impl Record<String> for Log {
+    fn record(self, x: String) -> Log = Log { lines: self.lines ++ [x] };
+}
+impl Record<Int> for Log {
+    fn record(self, x: Int) -> Log = self.record("#" ++ to_string(x));
 }
 
-$ cargo run -q --features m7 -- gap.brg
-  × match is not exhaustive
-   ╭─[gap.brg:3:27]
- 2 │
- 3 │ fn size(e: Calc) -> Int = match e {
-   ·                           ────┬────
-   ·                               ╰── here
- 4 │     Num(_) => 1,
-   ╰────
+fn main() {
+    let l = Log { lines: [] }.record("start").record(7);
+    println(l.lines);
+}
+```
+```
+struct NotFound { key: String }
+type AppError = Missing(String) | TooBig(Int);
+
+impl From<NotFound> for AppError {
+    fn from(e: NotFound) -> Self = Missing(e.key);
+}
+
+fn lookup(k: String) -> Result<Int, NotFound> =
+    if k == "a" { Ok(40) } else if k == "b" { Ok(2) }
+    else { Err(NotFound { key: k }) };
+
+fn add(j: String, k: String) -> Result<Int, AppError> {
+    let s = lookup(j)? + lookup(k)?;
+    if s > 100 { Err(TooBig(s)) } else { Ok(s) }
+}
+
+fn main() {
+    println(add("a", "b"));
+    println(add("a", "z"));
+}
 ```
 
 # Concept questions
 A few sentences each, in your own words. These are about the code you wrote. Point at your own implementation where a question asks you to, rather than repeating the textbook's answers.
 
-**calc.brg (above) prints Err("divide by zero") for Div(Num(1), Add(Num(0), Num(0))). Trace that call through your code: which arm of the match runs at each level, what your matcher binds, and what your Try arm does when result(r)? sees an Ok. Then explain how a failing ? leaves the enclosing function: what your evaluator raises, and which part of your earlier code turns it into the function's result.**
+**In media.brg (above), the one call x.describe() inside catalogue runs Book's method during the first call and Song's during the second. Trace how your evaluator's Method arm picks the body each time: what head key it computes, which table it looks in, and how it builds the body's scope. Then explain why Book.new("Dune", 412) is accepted while Pos.sum() is NoReceiver. Why does the body's scope start from env.root() and not from the caller's environment?**
 
-The match calls reach my e_match function in eval.rs. The scrutinee is `Div(Num(1), Add(Num(0), Num(0)))`. My code then iterates through the arms checking for a match. When it reaches `Div(l, r)`, it matches, causing the body of the that arm to run with the bindings `l = Num(1)`, `r = Add(Num(0), Num(0))`. The body then calls `result` on `r`. `r` matches to `Add(l, r)`, which binds `l = Num(0)`, `r = Num(0)`. These are both put through `result` which gives `Ok(0)` for both. The `?` activates my try arm in eval.rs which calls `e_try`. Because the constructor's name for both results are `"Ok"`, the try simply returns a cloned version of the inner value (which is `0` for both). `0 + 0 = 0`, so the outer `result(r)` returns `Ok(0)`. The `?` then unwraps the `0` and `d` is bound to `0`. The proceeding if check resolves to true, meaning the first branch is taken. This branch returns `Err("divide by zero")` for `result(Div(Num(1), Add(Num(0), Num(0))))`.
+my `e_method` function evaluates `x` to Value::Struct in both cases, just with different names and parameters. It passes that reciever to `head_key` which gives the key for that specific struct type. It then gets the specific method we are trying to call from `methods.get` by passing in the head key and the name of the method. It then builds the scope by calling `env.root()`, then iterating over the fields of the found method and the arguments from the struct and binding cooresponding fields and args. 
 
-A failing ? raises `Err(Control::Return(val))` in `e_try`. This immediately causes the result of `result` to be the error (which is `Err("divide by zero")` in the case of `result` in `calc.brg`)
+`sum` has self as it's first argument, so it needs to be called on a struct, not a type.
 
+It doesn't start from the callers environment because methods are only supposed to have access to preludes, top-level fns, struct fields, and method parameters, not variables from the caller's environment.
 
-**gap.brg (above) is rejected before it runs, although main never builds a Div. Show what your normalize produces for each arm of size, what your signature returns for Calc, and how covers concludes that a value escapes every row. Why must signature return None for Int, and what would go wrong if it returned the literals that appear in the arms?**
+**When media.brg's checker meets x.describe(), x has type T, which has no impl. Explain how your Method arm still finds describe and its result type, and what changes when impl Describe for Song becomes impl Song. Why is a call such as T.describe(), with the type parameter itself as the receiver, rejected as TypeParamCall?**
 
-Normalize:
+To find a method, `find_method` is called. When the method isn't found in `impl_methods` or `builtin_sig`, `bound_sig` is called. `bound_sig` determines that `T` has the `Describe` trait and is able to get the signatures of the methods in that trait, which gives the signature of the method that is being searched for.
 
-`Num(_)` -> `Pat::Con(Con::Ctor("Num"), vec![Pat::Wild])`
+When its `impl Song`, the impl no longer implements the `Describe` interface; therefore, there is no promise that it implements `describe`; therefore, Songs can't be used as inputs to `catalogue` which requires that promise.
 
-`Add(l, r)` -> `Pat::Con(Con::Ctor("Add"), vec![Pat::Wild, Pat::Wild])`
+A type parameter has no head at runtime; therefore, the evaluator would not know what method to call.
 
-My signature returns 
-```
-Some(
-    vec![
-        (Con::Ctor("Num"), vec![
-            Ty{kind: TyKind::Int, span: ..}
-            ]), 
-        (Con::Ctor("Add"), vec![
-            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}, 
-            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}]), 
-        (Con::Ctor("Div"), vec![
-            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}, 
-            Ty{kind: TyKind::Named("Calc", vec![]), span: ..}])
-        ]
-    )
-```
-In `covers`, the matrix for the match in `size` ends up looking like this:
-```
-[
-    [Pat::Con(Con::Ctor("Num"), vec![Pat::Wild])],
-    [Pat::Con(Con::Ctor("Add"), vec![Pat::Wild, Pat::Wild])]
-]
-```
-It then calls `useful` with that matrix as `rows`, `&[Pat::Wild]` for `q`, `[Ty{kind: TyKind::Named("Calc", vec![]), span: ..}]` for `tys`, and the `signature` fn for `sig`. `useful` then opens the signature, and goes through each constructor seeing if `&[Pat::Wild]` would be useful as a match for that constructor. `covers` would then return the not of that. When `useful` hits the `Div(Calc, Calc)` it would consider `&[Pat::Wild]` to be useful and therefore find that the match function doesn't cover all cases.
+**The chapter's Log example implements Record<String> and Record<Int>, and Log { lines: [] }.record("start").record(7) prints ["start", "#7"] when checked but ["start", 7] when run unchecked. Both calls have the head Log and the name record. Explain what the checker records, where your evaluator's Method arm reads it, and why the unchecked run takes the other path. What does this say about whether dispatch by head alone determines the method?**
 
-Int has no constructors, therefore it can only be caught with a wild or a variable. For signature of Int to return the literals that appear in the arms, it would have to return all possible int literals, which would be crazy.
+The checker records the correct implementations for the types. With the checker, the string goes under the string record method and the int goes under the int record method (which gives `"#7"`). However, without type checking, they would both just use the String implementation. x would get bound to 7 with no type checking and we would end up with `["start", 7]`. 
 
-**match (Some(1), true) { (None, _) => 0, (_, false) => 1 } is not exhaustive, but neither column alone has a missing constructor. Name a value that escapes both arms, and explain how the usefulness test finds the gap by looking at the two columns together. Then explain why your is_exhaustive leaves out a guarded arm, using match Err("no") { Ok(n) if n > 0 => n, Ok(_) | Err(_) => 0 }.**
+The method arm reads the record in `self.conversions` to find the specific method chosen by the checker.
 
-`(Some(1), true)` would escape both arms.
+The unchecked run doesn't find the method in `self.conversions`, so it gets the head key from the reciever and gets a method from the head that matches the name of the method trying to be called.
 
-The usefulness test would try all combinations to see if a wild at the end would be useful. When it reaches the `(Some(1), true)` combination, it would find the wild to be useful.
+Dispatch by head alone can't always find the method because sometimes there are multiple implementations with the same method.
 
-My `is_exhaustive` leaves out guards because determining if guarded arms are exhaustive is an impossible problem. In `match Err("no") { Ok(n) if n > 0 => n, Ok(_) | Err(_) => 0 }`, the guarded arm is ignored, and the `Ok(_) | Err(_) => 0` arm is used to check for exhaustiveness.
+**In the chapter's ? example, add("a", "z") prints Err(Missing("z")). Trace what your checker's Try arm does with lookup(k)?, whose error type is NotFound inside a function returning Result<Int, AppError>, and what your evaluator's Try arm does with the Err. Why does the same program run unchecked print Err(NotFound { key: "z" }), and why must nothing be recorded when the two error types already agree?**
 
-**match (1, 2) { (a, a) => a, _ => 0 } is NonLinearPattern and match Some(1) { Some(a) | None => 0 } is OrPatternBindings. Point at where your check_pattern catches each one. Why does Bridger reject a repeated variable instead of reading it as an equality test, and why must both sides of an | bind the same names at the same types?**
+My try arm first evaluates the thing being tried, which is `Err(Missing("z"))`. Because its a contructor named "Err" and there is a conversion marked at the span by the checker, my try arm produces `Err(Control::Return(Err(Missing("z"))))` which sends it out of add and into main. NotFound isn't an AppError, but because there is an implementation of `From` to convert NotFound to Missing (which is an AppError), the program is accepted.
 
-In my `check_pattern` fn, a top-level mutable map of bindings is kept. In `(a, a)`, the first `a` would get added to that map in `Pattern::Var`. When the `Pattern::Var` arm is called again for the second `a`, the name would already be in the map, so `NonLinearPattern` would be raised. My `Pattern::Or` branch creates a seperate list of bindings for each side. Once both sides have been evaluated, it makes sure that there are no names bound in one that aren't bound in the other and it makes sure the bindings to those names match, otherwise, it raises `OrPatternBindings`.
+When unchecked, the conversion span is never logged by check.rs. Because of this, the `Err(NotFound { key: "z" })` is never converted to `Err(Missing("z"))`.
 
-Bridger rejects a repeated variable to maintain linearity, allowing for disjoint unions.
+When the two error types agree, there is no reason to make a conversion, so no conversion span needs to be recorded.
 
-Both sides of | must bind the same names to the same types because the right side of the => needs a consistent set of bindings to be checked properly.
+**A rule filter that calls same(b).describe(), where same returns its Book argument and b is a generator variable over a relation of books, is rejected as impure when Song's describe prints, although Book's has no effect. Writing b.describe() is accepted. Explain both results through the callee keys your purity walk gets from calls::method_callee, and say how your code builds the witness. Why is the purity judgment coarser here than the checker, which knows that same(b) has type Book?**
 
-**A rule filter that reaches a recursive function is Recursive, yet a guard may reach one: match 1 { k if false and up(k) => 0, _ => 1 } is accepted, where up calls itself. Explain why the two places are treated differently, and how your check_guards reuses your M6 purity judgment while allowing recursion. How does your code build the witness [ping, println] for a guard that calls ping, which prints?**
+My purity judgement calls `calls::method_callee` which gives `"Book.describe"` for `b.describe`, but just `".describe"` for `same(b).describe()`. The `".describe"` key is part of `impures`, while `"Book.describe"` is not part of that set.
 
-The two places are treated differently because if a rule has an infinite recurse, that hangs the engine, while if a match guard has an infinite recurse, that just causes the user's code to hang. 
+To build the witness, my code does a fixed point search through keys to determine which are impure. It gets all the keys in the program, then for each key gets all methods. If the method has effects or calls another method/function that is impure, it will be added to impures with its key put into whatever witness was found (if it was a method/function call, otherwise its just a single-element list with it's key).
 
-The `witness_in` fn (used by both filters and guards) doesn't check for recursion, it just finds an effect and returns the witness to that effect if found, which is important for both filters and guards. 
-
-`witness_in` takes a list of impure functions (which includes `println`), and their witnesses. `ping` would be included in that list (after prior code discovers `println` in `ping`), and when `witness_in` is called on the guard, it would see `ping` in both the guard and the impure list and report a witness that includes `ping` and `ping`'s own witness (`println`), giving `[ping, println]`
+The purity judgement is coarser because it just runs on declarations, which is cheaper, but coarser (errs toward rejection).
 
 # How you implemented it
-**Walk through your matcher from start to finish: one sentence per kind of pattern, saying how it decides whether the value fits and what it binds. Say how your :: and ...rest arms keep the tail shared, and how your | arm tries its sides. Naming the provided tools you used (Value::Ctor, List::uncons, Pattern::binders, type_of, Control) is encouraged.**
+**Walk through your evaluator's Struct, Field, and Method arms: the order in which each evaluates its parts and makes its checks, and how Struct arrives at declaration order. Naming the provided tools you used (Value::Struct, Value::Type, head_key, builtin_method, enter_call/leave_call) is encouraged.**
 
-Matcher:
+Struct:
 
-Pattern::Wild arm: always fits; return an empty binding list.
+1. evaluate all fields
 
-Pattern::Lit arm: check if the value is the cooresponding lit, if so, empty binding list.
+2. iterate over all fields checking for duplicates
 
-Pattern::Var arm: always fits; bind the value to the name of the var.
+3. check that the struct name actually cooresponds to a declared struct and get the fields of that struct
 
-Pattern::Ctor arm: if the value is a constructor of the same type, match the patterns of the arguments then return all the bindings bound by that.
+4. if a field is missing from the struct literal, report `MissingField`
 
-Pattern::Tuple arm: if the value is a tuple of the same length, collect the bindings of the elements.
+5. if a field from the struct literal is not present in the struct declaration, report `NoSuchField`
 
-Pattern::List arm: if the value is a list, check whether a ...rest is provided, if so, confirm there are less than or equal patterns before the ...rest than are actually in the list, then match all the patterns before the ...rest, then match the ...rest, then return all the bindings that resulted from that, if ...rest isn't provided, confirm the list is the same length as the number of patterns in the list pattern, then match them all and return all the bindings.
+6. for each field of the declaration (in field declaration order), the cooresponding struct literal field is pushed into the value array for the fields of the final struct
 
-Pattern::Cons arm: first check the value is a list, then check the list can be unconsed into a head and tail, then match the head to the first pattern and the tail to the second pattern.
+7. output a struct value (`Value::Struct`) with the name given by the expression and the fields from step 6
 
-Pattern::Struct arm: unimplemented (m8 code)
+Field:
 
-Pattern::Or arm: first try matching the value to the first pattern, if that fails, try matching the value to the second pattern
+1. evaluate the struct
 
+2. get the fields from the struct (if its not a struct, report `NoSuchField`)
 
-My :: and ...rest arms keep the tail shared by using provided uncons and tail functions of the List type.
+3. for each field, if the name matches the queried name, return that field's value
 
-I already described how the | arm tries its sides.
+4. if no match occured, `NoSuchField`
 
-Tools I used: Value::Ctor, List::uncons, List::tail
+Method:
 
-**Describe your checker's Match and Try arms: how you check each arm on its own copy of the context, when you call is_exhaustive, and how ? decides between TryInNonCarrierFunction, TryInLambda, and a Mismatch of error types.**
+1. evaluate the reciever
 
-checker's Match and Try arms:
+2. evaluate all arguments
 
-    how I check each arm on its own copy of the context: 
+3. if there is a conversion at that span, save that as the method
 
-    `check_pattern` creates its own copy of ctx which is used only for the filter and body of that arm
+4. if no conversion:
 
-    when I call is_exhaustive: 
+4a: call `head_key` on the reciever
 
-    after checking every arm individually; if not exhaustive, report NonExhaustiveMatch
+4b: if `head_key` returned a key, find the method for that key and the method name that is being searched for
 
-    how ? decides between TryInNonCarrierFunction, TryInLambda, and a Mismatch of error types:
+4c: if a method was found from that search, save that as the method and save the key that was used
 
-    If the return type doesn't unify with a carrier that matches the wrapper, then we check if it is in a lambda, if so, TryInLambda, otherwise, TryInNonCarrierFunction. If the return type is a Meta, call note_try_pinned(id) on that meta, which can later cause TryInLambda in the Expr::Lambda arm if the lambda_ret happens to be a meta of the same id. 
+4d: if a method wasn't found from the search, check `builtin_method`
+
+4e: if an id is found from `builtin_method`, put the reciever at the start of the list of evaluated arguments, then call `eval_prelude` and return that
+
+4f: if it wasn't found from the original search or from `builtin_method`, return `NoSuchMethod`
+
+5. check whether the method requires self. If it does and the reciever is a type (`Value::Type`), `NoReceiver`. If it doesn't and the reciever isn't a type, `NotAMethod`.
+
+6. check the arities of the provided arguments and the found method
+
+7. create a fresh scope from `env.root()`
+
+8. if the found method has self, bind the reciever as "self"
+
+9. extend the scope for each found method parameter, provided argument pair
+
+10. call `enter_call`
+
+11. eval the method body with the scope
+
+12. collect a return value if it exists
+
+13. call `leave_call`
+
+14. return the evaluated value
+
+**Describe your checker's Struct, Field, and Method arms: how you use instantiate_struct and Ty::substitute to check a generic struct's fields, how the Method arm decides what its receiver is, and how it tells FieldNotMethod from NoSuchMethod.**
+
+Struct:
+
+1. first check struct_decl for the struct's name
+
+2. if not found, check all declarations for the name, if found here, return `NotAStruct`, otherwise `UnknownType`
+
+3. check for duplicates in the fields
+
+4. check the fields for fields that don't exist in the found method
+
+5. call `instantiate_struct` on the found struct to get it's type and variables for its parameters
+
+6. for each field, check its type to make sure it matches with the cooresponding type from the found struct (substituted with the map from step 5)
+
+7. output the type from `instantiate_struct`
+
+Field:
+
+1. check the type of the reciever
+
+2. resolve the reciever
+
+3. if the reciever is an unsolved inference variable, return `undetermined` at the span
+
+4. if its not a meta or named, `FieldOfNonStruct`
+
+5. If it is named, but the name is not found in `struct_decl`, `FieldOfNonStruct`
+
+6. for a found name, first create a generics map
+
+7. iterate over the fields, if one of the fields matches the quieried fields, return that type (substituded through the generics map)
+
+8. if no match was found, `NoSuchField`
+
+Method:
+
+1. store the name of the reciever
+
+2. if the name is in `type_params`, `TypeParamCall`
+
+3. check the reciever
+
+4. call `type_receiver` on the name of the reciever to get the resolved reciever type. If `type_receiver` worked, store true for `is_associated`, otherwise resolve the reciever manually and store false for `is_associated`
+
+5. if the reciever is meta, return `undetermined` at the span
+
+6. call `find_method` on the resolved type and method name. If a method is found take A path, if not take B path
+
+A7. check for `NoReceiver` and `NotAMethod` based on `is_self` and `is_associated`
+
+A8. get the method signature from `method_sig`
+
+A9. `ArityMismatch` for a mismatch of arguments and params in the signature
+
+A10. check all the args against the params
+
+A11. return the result type from the signature
+
+B7. check for a field of the same name as the tried method name
+
+B8. if one is found, report `FieldNotMethod`
+
+B9. report `NoSuchMethod`
+
+**Describe how you extended your purity walk and check_guards: which new forms only descend, how a method key joins your impurity fixpoint and recursion check, and where is_prelude_fn comes in.**
+
+Struct and Field only descend because they are pure expressions so long as their sub expressions are.
+
+For the fixed-point walk, I iterate over every key and for each key I iterate over every method body checking purity. If a method or try is found in the purity check, check the impure set for that method/try key from `method_callee`.
+
+The check_guards function now checks all method bodies for match calls as well.
+
+I never needed to use is_prelude_fn to get my implementation to pass all tests.
 
 **Point out anything that was tricky, a bug you fixed, or a design choice you made. If you used an assistant, say what you had it do and how you checked its work.**
 
-One thing that was tricky was figuring out what the purpose of each helper function was. My assistant guided me through every code addition when I got stuck or was confused by the language of the textbook. The assistant also helped fix rust compilation issues. I checked its work by successfully compiling the code.
+It was tricky to figure out how to get the properly resolved reciever in T_Method. I used an assistant to point me in the right direction only when I was stuck. I was having an issue when working on the tests in programs.rs where the out files had a \r after each line causing them to be unequal with the outputs from the interpretter. I asked the agent I was using to fix those files to not have the \r. It decided to use git reset --hard as a solution to the problem *facepalm*. I had not made any git commits. After doing what I could to recover my work, I decided to use the agent to redo the remaining work that I had already done (in a safer mode). I checked its work by rerunning the tests that I had been passing before it reset my work.

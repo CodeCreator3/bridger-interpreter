@@ -1011,12 +1011,10 @@ impl Checker {
                         }
                         names.push(field.0.clone())
                     }
-                    let mut required_names = vec![];
-                    for required_field in found_struct.clone().1 {
-                        required_names.push(required_field.name.clone());
+                    for required_field in &found_struct.1 {
                         if !names.contains(&required_field.name) {
                             return Err(TyError::MissingField {
-                                field: required_field.name,
+                                field: required_field.name.clone(),
                                 span: *span,
                             });
                         }
@@ -1025,23 +1023,19 @@ impl Checker {
                         self.instantiate_struct(name, &found_struct.0, expected, *span)?;
                     let mut vals = vec![];
                     for field in fields {
-                        let mut decl_ty = None;
-                        for struct_field in found_struct.clone().1 {
-                            if struct_field.name == *field.0 {
-                                decl_ty = Some(struct_field.ty)
-                            }
-                        }
-                        let field_ty = decl_ty.unwrap().substitute(&map);
-                        let val = self.check_expr(&field.1, ctx, Some(&field_ty))?;
-                        vals.push(val);
-                    }
-                    for field in fields {
-                        if !required_names.contains(&field.0) {
+                        let Some(decl_ty) = found_struct
+                            .1
+                            .iter()
+                            .find(|struct_field| struct_field.name == *field.0)
+                        else {
                             return Err(TyError::NoSuchField {
                                 field: field.0.clone(),
                                 span: field.1.span(),
                             });
-                        }
+                        };
+                        let field_ty = decl_ty.ty.clone().substitute(&map);
+                        let val = self.check_expr(&field.1, ctx, Some(&field_ty))?;
+                        vals.push(val);
                     }
                     Ok(lit_type)
                 } else if self.decl(name).is_some() {

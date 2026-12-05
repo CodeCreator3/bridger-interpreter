@@ -294,7 +294,7 @@ fn compute_impure(program: &Program) -> HashMap<Name, Vec<Name>> {
             for p in params {
                 locals.insert(p.name.clone());
             }
-            if let Some((_, w)) = witness_in(body, &locals, program, &impure) {
+            if let Some((_, w)) = witness_in(body, &locals, program, &impure, Some(name)) {
                 next.insert(name.clone(), w);
             }
         }
@@ -302,7 +302,7 @@ fn compute_impure(program: &Program) -> HashMap<Name, Vec<Name>> {
         for key in methods.clone() {
             for (body, _) in calls::method_bodies(program, &key) {
                 let locals = bound_names(body);
-                if let Some((_, w)) = witness_in(body, &locals, program, &impure) {
+                if let Some((_, w)) = witness_in(body, &locals, program, &impure, None) {
                     next.insert(key.clone(), w);
                     break;
                 }
@@ -325,6 +325,12 @@ fn witness_in(
     locals: &HashSet<Name>,
     program: &Program,
     impure: &HashMap<Name, Vec<Name>>,
+    // The function whose own witness is being computed (in
+    // `compute_impure`): its self-calls are not effects for itself — the
+    // least fixpoint takes the path that does not go through the cycle,
+    // and plain recursion is judged by `calls_itself` instead. `None`
+    // everywhere else.
+    self_name: Option<&Name>,
 ) -> Option<(Span, Vec<Name>)> {
     // A rule filter and a match guard may now contain struct literals, field accesses, method calls, and ?.
 
@@ -377,6 +383,10 @@ fn witness_in(
                     if locals.contains(name) {
                         return Some((span, vec![name.clone()]));
                     }
+                    // A self-call: not an effect for the function being computed.
+                    if Some(name) == self_name {
+                        continue;
+                    }
                     // An impure function: the witness runs through it.
                     if let Some(w) = impure.get(name) {
                         let mut v = vec![name.clone()];
@@ -405,17 +415,19 @@ fn witness_in(
                     };
                     if let Some(idx) = cb {
                         if let Some(Expr::Var(n2, _)) = args.get(idx) {
-                            if let Some(w) = impure.get(n2) {
-                                let mut v = vec![n2.clone()];
-                                v.extend(w.iter().cloned());
-                                return Some((span, v));
-                            }
-                            if matches!(
-                                program.decls.get(n2),
-                                Some(Decl::Relation(_)) | Some(Decl::Global(..))
-                            ) || locals.contains(n2)
-                            {
-                                return Some((span, vec![n2.clone()]));
+                            if Some(n2) != self_name {
+                                if let Some(w) = impure.get(n2) {
+                                    let mut v = vec![n2.clone()];
+                                    v.extend(w.iter().cloned());
+                                    return Some((span, v));
+                                }
+                                if matches!(
+                                    program.decls.get(n2),
+                                    Some(Decl::Relation(_)) | Some(Decl::Global(..))
+                                ) || locals.contains(n2)
+                                {
+                                    return Some((span, vec![n2.clone()]));
+                                }
                             }
                         }
                     }
@@ -497,7 +509,7 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
 
         // An effect the filter reaches: the witness is the chain of calls
         // from the filter to the effect, outermost first.
-        if let Some((span, witness)) = witness_in(term, &locals, program, &impure) {
+        if let Some((span, witness)) = witness_in(term, &locals, program, &impure, None) {
             return Err(RuleError::Impure { span, witness });
         }
 
@@ -568,7 +580,7 @@ pub fn check_guards(program: &Program) -> Result<(), RuleError> {
                         let mut locals = bound_names(&guard);
                         locals.extend(arm.pat.binders());
                         locals.extend(exprs.clone().1);
-                        if let Some(result) = witness_in(&guard, &locals, program, &impures) {
+                        if let Some(result) = witness_in(&guard, &locals, program, &impures, None) {
                             violations.push((
                                 RuleError::ImpureGuard {
                                     span: result.0,

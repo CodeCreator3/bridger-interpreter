@@ -224,17 +224,14 @@ impl Interpreter {
         let val1 = self.eval_expr(expr1, env)?;
         let val2 = self.eval_expr(expr2, env)?;
         match (val1, val2) {
-            (Value::Int(n1), Value::Int(n2)) => {
-                println!("divormod: op={:?} n1={} n2={} span={:?}", op, n1, n2, span);
-                match n2 {
-                    0 => Err(Control::Raise(RuntimeError::DivByZero { span: *span })),
-                    _ => match *op {
-                        BinOp::Div => Ok(Value::Int(n1.wrapping_div(n2))),
-                        BinOp::Mod => Ok(Value::Int(n1.wrapping_rem(n2))),
-                        _ => panic!(),
-                    },
-                }
-            }
+            (Value::Int(n1), Value::Int(n2)) => match n2 {
+                0 => Err(Control::Raise(RuntimeError::DivByZero { span: *span })),
+                _ => match *op {
+                    BinOp::Div => Ok(Value::Int(n1.wrapping_div(n2))),
+                    BinOp::Mod => Ok(Value::Int(n1.wrapping_rem(n2))),
+                    _ => panic!(),
+                },
+            },
             (left, right) => {
                 let offender = if matches!(left, Value::Int(_)) {
                     &right
@@ -1221,44 +1218,37 @@ impl Interpreter {
             }
         }
 
-        if let Some(decl) = self.program.decls.get(name) {
-            if let Decl::Struct(_gens, fields) = decl {
-                let mut struct_names = vec![];
-                for field in fields {
-                    if !names.contains(&field.name) {
-                        return Err(Control::Raise(RuntimeError::MissingField {
-                            field: field.name.clone(),
-                            span: *span,
-                        }));
-                    }
-                    struct_names.push(field.name.clone())
+        if let Some(Decl::Struct(_gens, fields)) = self.program.decls.get(name) {
+            let mut struct_names = vec![];
+            for field in fields {
+                if !names.contains(&field.name) {
+                    return Err(Control::Raise(RuntimeError::MissingField {
+                        field: field.name.clone(),
+                        span: *span,
+                    }));
                 }
-
-                for name in names {
-                    if !struct_names.contains(&name) {
-                        return Err(Control::Raise(RuntimeError::NoSuchField {
-                            field: name,
-                            span: *span,
-                        }));
-                    }
-                }
-
-                let mut result_fields = vec![];
-
-                for name in struct_names {
-                    for field in &fields_evaled {
-                        if field.0 == name {
-                            result_fields.push(field.clone());
-                        }
-                    }
-                }
-                Ok(Value::Struct(name.clone(), Rc::from(result_fields)))
-            } else {
-                Err(Control::Raise(RuntimeError::NotAStruct {
-                    name: name.clone(),
-                    span: *span,
-                }))
+                struct_names.push(field.name.clone())
             }
+
+            for name in names {
+                if !struct_names.contains(&name) {
+                    return Err(Control::Raise(RuntimeError::NoSuchField {
+                        field: name,
+                        span: *span,
+                    }));
+                }
+            }
+
+            let mut result_fields = vec![];
+
+            for name in struct_names {
+                for field in &fields_evaled {
+                    if field.0 == name {
+                        result_fields.push(field.clone());
+                    }
+                }
+            }
+            Ok(Value::Struct(name.clone(), Rc::from(result_fields)))
         } else {
             Err(Control::Raise(RuntimeError::NotAStruct {
                 name: name.clone(),
